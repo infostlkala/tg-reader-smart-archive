@@ -40,17 +40,168 @@ AI_API_BASE_URL = (os.environ.get("AI_API_BASE_URL") or "").strip().rstrip("/")
 AI_API_KEY = (os.environ.get("AI_API_KEY") or "").strip()
 AI_MODEL = (os.environ.get("AI_MODEL") or "").strip()
 
+# کلیدهای محیطی که در بکاپ ابری (روی سایت) ذخیره می‌شوند تا سرور Railway جدید فقط با BOOTSTRAP_CONFIG بالا بیاید
+PORTABLE_ENV_KEYS = (
+    "FTP_HOST", "FTP_PORT", "FTP_USER", "FTP_PASS", "FTP_SECURE",
+    "FTP_REMOTE_DIR", "MEDIA_PUBLIC_BASE_URL", "MAX_MEDIA_MB",
+    "VISION_ENABLED", "AI_API_BASE_URL", "AI_API_KEY", "AI_MODEL",
+    "ADMIN_PASSWORD", "API_ID", "API_HASH", "TG_SESSION", "TG_PROXY",
+)
+_HYDRATED_FROM_CLOUD = False
+
+
+def current_pub_cfg() -> dict:
+    """تنظیمات انتشار با fallback خودکار از runtime_env بازیابی‌شده از سایت."""
+    fb = store.get_settings().get("runtime_env") or {}
+    return publisher.publish_config(fallback_env=fb)
+
+
+def effective_admin_password() -> str:
+    env_pw = (os.environ.get("ADMIN_PASSWORD") or "").strip()
+    if env_pw:
+        return env_pw
+    fb = store.get_settings().get("runtime_env") or {}
+    return (fb.get("ADMIN_PASSWORD") or "").strip() or ADMIN_PASSWORD
+
+
+def _pause_file() -> str:
+    return os.path.join(DATA_DIR, "worker.paused")
+
+
+def is_locally_paused() -> bool:
+    return os.path.isfile(_pause_file())
+
+
+def set_locally_paused(paused: bool):
+    p = _pause_file()
+    if paused:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S"))
+    else:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
 
 def ai_cfg() -> dict:
-    """تنظیمات هوش مصنوعی: اول از store (پنل)، بعد از متغیر محیطی.
-    خروجی: {base_url, api_key, model, vision}"""
+    """تنظیمات هوش مصنوعی: اول از پنل (store)، بعد متغیر محیطی، بعد runtime_env بازیابی‌شده."""
     s = store.get_settings()
+    fb = s.get("runtime_env") or {}
+    vis_env = os.environ.get("VISION_ENABLED")
+    if vis_env is None:
+        vis_env = str(fb.get("VISION_ENABLED") if fb.get("VISION_ENABLED") is not None else "1")
     return {
-        "base_url": (s.get("ai_base_url") or AI_API_BASE_URL or "").strip().rstrip("/"),
-        "api_key": (s.get("ai_api_key") or AI_API_KEY or "").strip(),
-        "model": (s.get("ai_model") or AI_MODEL or "").strip(),
-        "vision": bool(s.get("ai_vision", True)) and os.environ.get("VISION_ENABLED", "1") == "1",
+        "base_url": (s.get("ai_base_url") or AI_API_BASE_URL or fb.get("AI_API_BASE_URL") or "").strip().rstrip("/"),
+        "api_key": (s.get("ai_api_key") or AI_API_KEY or fb.get("AI_API_KEY") or "").strip(),
+        "model": (s.get("ai_model") or AI_MODEL or fb.get("AI_MODEL") or "").strip(),
+        "vision": bool(s.get("ai_vision", True)) and str(vis_env).strip() == "1",
     }
+
+
+def _collect_runtime_env() -> dict:
+    """جمع‌آوری متغیرهای قابل انتقال از محیط فعلی + fallback ذخیره‌شده."""
+    saved_fb = store.get_settings().get("runtime_env") or {}
+    out = {}
+    for k in PORTABLE_ENV_KEYS:
+        val = (os.environ.get(k) or "").strip() or (str(saved_fb.get(k) or "")).strip()
+        if val:
+            out[k] = val
+    return out
+
+
+def build_cloud_state() -> dict:
+    """بسته کامل وضعیت سرور برای ذخیره در دیتابیس سایت و بازیابی فوری روی سرور Railway جدید."""
+    s = store.get_settings()
+    # اطمینان از ذخیره api_id/api_hash/tg_session حتی اگر فقط در env باشند
+    clean_settings = dict(s)
+    clean_settings.pop("runtime_env", None)
+    if API_ID_ENV and not clean_settings.get("api_id"):
+        clean_settings["api_id"] = API_ID_ENV
+    if API_HASH_ENV and not clean_settings.get("api_hash"):
+        clean_settings["api_hash"] = API_HASH_ENV
+    if TG_SESSION_ENV and not clean_settings.get("tg_session"):
+        clean_settings["tg_session"] = TG_SESSION_ENV
+    return {
+        "version": 1,
+        "saved_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+        "settings": clean_settings,
+        "runtime_env": _collect_runtime_env(),
+    }
+
+
+def sync_state_to_cloud(reason: str = "auto") -> dict:
+    """پشتیبان‌گیری امن وضعیت سرور روی دیتابیس سایت (tg_app_state)."""
+    cfg = current_pub_cfg()
+    if not publisher.publish_enabled(cfg):
+        return {"ok": False, "error": "انتشار (PUBLISH_ENDPOINT_URL/SECRET) تنظیم نشده است."}
+    state = build_cloud_state()
+    res = publisher.save_cloud_state(state, cfg)
+    now_str = res.get("updated_at") or state["saved_at"]
+    store.save_settings({"last_cloud_backup": now_str, "runtime_env": state["runtime_env"]})
+    print(f"[cloud-state] backup OK ({reason}, {res.get('bytes', 0)} bytes)", flush=True)
+    return {"ok": True, "updated_at": now_str, "bytes": res.get("bytes", 0)}
+
+
+def _sync_state_async(reason: str = "auto"):
+    def _run():
+        try:
+            sync_state_to_cloud(reason=reason)
+        except Exception as e:
+            print(f"[cloud-state] auto-backup failed ({reason}): {str(e)[:120]}", flush=True)
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def auto_hydrate_from_cloud(force: bool = False) -> dict:
+    """بازیابی خودکار هنگام بالا آمدن سرور Railway جدید (حتی بدون Volume):
+    اگر سشن تلگرام یا پیام‌های SQLite خالی باشند، از دیتابیس دائمی سایت پر می‌شوند."""
+    global _HYDRATED_FROM_CLOUD
+    cfg = current_pub_cfg()
+    if not publisher.publish_enabled(cfg):
+        return {"ok": False, "skipped": True, "reason": "publish not enabled"}
+    s = store.get_settings()
+    has_sess = bool(s.get("tg_session") or TG_SESSION_ENV)
+    local_total = store.total_count()
+    if not force and has_sess and local_total > 0:
+        return {"ok": True, "skipped": True, "reason": "local state present"}
+    restored_settings = False
+    restored_messages = 0
+    try:
+        st_res = publisher.load_cloud_state(cfg)
+        if st_res.get("found") and isinstance(st_res.get("state"), dict):
+            cloud_state = st_res["state"]
+            cs = cloud_state.get("settings") or {}
+            renv = cloud_state.get("runtime_env") or {}
+            merged = dict(cs)
+            if renv:
+                merged["runtime_env"] = renv
+            if st_res.get("updated_at"):
+                merged["last_cloud_backup"] = str(st_res["updated_at"])
+            store.save_settings(merged)
+            apply_network_settings()
+            restored_settings = True
+        if force or local_total == 0:
+            msgs = publisher.fetch_cloud_messages(cfg, limit=5000)
+            by_ch = {}
+            for m in msgs:
+                ch = (m.get("channel") or "").strip()
+                if ch:
+                    by_ch.setdefault(ch, []).append(m)
+            for ch, ch_msgs in by_ch.items():
+                store.upsert_messages(ch, ch_msgs)
+                restored_messages += len(ch_msgs)
+            # اگر کانال‌ها هنوز روی پیش‌فرض telegram مانده‌اند، از کانال‌های دیتابیس پر کن
+            cur_s = store.get_settings()
+            if by_ch and (not cur_s.get("channels") or cur_s.get("channels") == ["telegram"]):
+                store.save_settings({"channels": sorted(by_ch.keys())})
+        _HYDRATED_FROM_CLOUD = restored_settings or restored_messages > 0
+        print(f"[hydrate] cloud restore OK: settings={restored_settings}, messages={restored_messages}",
+              flush=True)
+        return {"ok": True, "settings": restored_settings, "messages": restored_messages}
+    except Exception as e:
+        print(f"[hydrate] cloud restore failed: {str(e)[:160]}", flush=True)
+        return {"ok": False, "error": str(e)[:200]}
 
 
 def ai_ready() -> bool:
@@ -187,7 +338,7 @@ MEDIA_TMP_ROOT = os.environ.get("MEDIA_TMP_ROOT", "/tmp/tg-media")
 def _auto_group_new(channel: str, new_msgs: list) -> int:
     """بعد از دریافت پیام‌های جدید: اگر پست فایل‌دار جدید رسیده،
     گروه‌بندی محصولات جدید (حتی بدون AI، با قاعده zip-boundary) انجام می‌شود."""
-    if not new_msgs or not publisher.publish_enabled():
+    if not new_msgs or not publisher.publish_enabled(current_pub_cfg()):
         return 0
     if not any(products.is_file_post(m) for m in new_msgs):
         return 0  # پست فایل‌دار جدیدی نیست؛ الگوی محصول تکمیل نشده
@@ -210,7 +361,7 @@ def do_fetch(channel: str, full_history: bool = False,
     فایل رسانه از تمپ حذف می‌شود؛ در غیر این صورت مثل قبل محلی نگه داشته می‌شود."""
     s = store.get_settings()
     engine = s.get("engine", "telethon")
-    pub_cfg = publisher.publish_config()
+    pub_cfg = current_pub_cfg()
     do_publish = publisher.publish_enabled(pub_cfg)
     # وقتی انتشار فعال است، رسانه به تمپ می‌رود؛ وقتی نه، به دیسک دائمی
     media_root = MEDIA_TMP_ROOT if do_publish else os.path.join(DATA_DIR, "media")
@@ -279,7 +430,7 @@ def _worker_loop():
     """حلقه پس‌زمینه: هر refresh_interval ثانیه همه کانال‌ها را چک می‌کند."""
     while True:
         s = store.get_settings()
-        if s.get("live_listen", True):
+        if s.get("live_listen", True) and not is_locally_paused():
             for ch in s.get("channels", []):
                 r = do_fetch(ch)
                 print(f"[worker] @{ch}: new={r.get('new')} err={r.get('error', '-')}",
@@ -311,6 +462,10 @@ def _start_worker():
     except OSError:
         print("[worker] another instance holds the lock; skipping", flush=True)
 
+
+# بازیابی خودکار از دیتابیس سایت در صورت راه‌اندازی روی سرور Railway تازه (پیش از شروع ورکر)
+if os.environ.get("AUTO_HYDRATE", "1") != "0":
+    auto_hydrate_from_cloud(force=False)
 
 if os.environ.get("WORKER_ENABLED", "1") != "0":
     _start_worker()
@@ -558,10 +713,32 @@ def api_messages(channel):
 
 
 # ---------- ورود ادمین ----------
+@app.route("/health")
+def health_check():
+    """بررسی سلامت و وضعیت بازیابی سرور (مفید برای Railway و اسکریپت انتقال ۱-کلیک)."""
+    s = store.get_settings()
+    channels = s.get("channels", [])
+    pub = current_pub_cfg()
+    return jsonify({
+        "ok": True,
+        "hydrated_from_cloud": _HYDRATED_FROM_CLOUD,
+        "has_session": bool(s.get("tg_session") or TG_SESSION_ENV),
+        "publish_on": publisher.publish_enabled(pub),
+        "ftp_ready": bool(pub.get("ftp_host") and pub.get("ftp_user")),
+        "worker_enabled": os.environ.get("WORKER_ENABLED", "1") != "0",
+        "worker_paused": is_locally_paused(),
+        "live_listen": bool(s.get("live_listen", True)),
+        "channels": channels,
+        "total_messages": store.total_count(),
+        "total_products": sum(store.product_count(ch) for ch in channels),
+        "last_cloud_backup": s.get("last_cloud_backup") or "",
+    })
+
+
 @app.route("/admin/login", methods=["GET", "POST"])
 def admin_login():
     if request.method == "POST":
-        if request.form.get("password", "") == ADMIN_PASSWORD:
+        if request.form.get("password", "") == effective_admin_password():
             session["admin"] = True
             return redirect(url_for("admin"))
         flash("رمز اشتباه است.")
@@ -599,13 +776,18 @@ def admin():
     elif raw.startswith("fetch_err="):
         result = {"ok": False, "error": raw[10:]}
     ai_eff = ai_cfg()
+    pub = current_pub_cfg()
     return render_template("admin.html", settings=s, counts=counts,
                            product_counts=product_counts,
                            api_id_env=API_ID_ENV or s.get("api_id", ""),
                            api_hash_set=bool(API_HASH_ENV or s.get("api_hash", "")),
                            ai_effective=ai_eff,
                            ai_key_set=bool(ai_eff.get("api_key")),
-                           publish_on=publisher.publish_enabled(),
+                           publish_on=publisher.publish_enabled(pub),
+                           ftp_ready=bool(pub.get("ftp_host") and pub.get("ftp_user")),
+                           worker_paused=is_locally_paused(),
+                           hydrated=_HYDRATED_FROM_CLOUD,
+                           last_cloud_backup=s.get("last_cloud_backup") or "",
                            result=result, has_session=bool(s.get("tg_session") or TG_SESSION_ENV),
                            relay=tg_client.relay_settings())
 
@@ -627,7 +809,8 @@ def admin_save():
         "live_listen": request.form.get("live_listen") == "on",
     }
     store.save_settings(s)
-    flash("تنظیمات ذخیره شد ✓")
+    _sync_state_async("admin_save")
+    flash("تنظیمات ذخیره شد ✓ (بکاپ ابری هم به‌روزرسانی شد)")
     return redirect(url_for("admin"))
 
 
@@ -687,7 +870,7 @@ def admin_republish():
 
     def job():
         global _job_state
-        pub_cfg = publisher.publish_config()
+        pub_cfg = current_pub_cfg()
         if not publisher.publish_enabled(pub_cfg):
             with _job_lock:
                 _job_state = {"running": False,
@@ -826,7 +1009,7 @@ def admin_media_selftest():
     results = []
     ok = 0
     hdrs = {"User-Agent": publisher.BROWSER_UA, "Accept": "*/*",
-            "Referer": (publisher.publish_config().get("media_base_url") or "https://stlkala.com/")}
+            "Referer": (current_pub_cfg().get("media_base_url") or "https://stlkala.com/")}
     for m in sample:
         url = m["media_url"]
         try:
@@ -862,6 +1045,7 @@ def admin_ai_save():
     s["ai_model"] = (request.form.get("ai_model") or "").strip()
     s["ai_vision"] = request.form.get("ai_vision") == "on"
     store.save_settings(s)
+    _sync_state_async("admin_ai_save")
     flash("تنظیمات هوش مصنوعی ذخیره شد ✓")
     return redirect(url_for("admin"))
 
@@ -968,7 +1152,7 @@ def admin_sync_media_paths():
     r = require_admin()
     if r:
         return jsonify({"ok": False, "error": "unauthorized"}), 401
-    pub_cfg = publisher.publish_config()
+    pub_cfg = current_pub_cfg()
     if request.is_json:
         channel = (request.json.get("channel") or _default_channel()).strip().lstrip("@")
         push_all = bool(request.json.get("push_all", True))
@@ -1036,7 +1220,7 @@ def admin_repair_media():
     def job():
         global _job_state
         s = store.get_settings()
-        pub_cfg = publisher.publish_config()
+        pub_cfg = current_pub_cfg()
         do_pub = publisher.publish_enabled(pub_cfg) and bool(pub_cfg["ftp_host"])
         if not do_pub:
             with _job_lock:
@@ -1161,7 +1345,7 @@ def admin_group_products():
 
 def _group_products_job(channel: str, only_ungrouped: bool = False) -> tuple:
     # گروه‌بندی zip-محور (قاعده کاربر): از هر zip تا zip قبلی = یک محصول
-    pub_cfg = publisher.publish_config()
+    pub_cfg = current_pub_cfg()
     if not publisher.publish_enabled(pub_cfg):
         raise RuntimeError("PUBLISH_ENDPOINT_URL/PUBLISH_SECRET ست نشده است.")
     _ai = ai_cfg()
@@ -1363,7 +1547,7 @@ def admin_migrate_media():
 
     def job():
         global _job_state
-        pub_cfg = publisher.publish_config()
+        pub_cfg = current_pub_cfg()
         if not (publisher.publish_enabled(pub_cfg) and pub_cfg["ftp_host"]):
             with _job_lock:
                 _job_state = {"running": False, "channel": channel, "started": 0,
@@ -1415,7 +1599,139 @@ def admin_relay():
     s["force_ipv4"] = request.form.get("force_ipv4") == "on"
     store.save_settings(s)
     apply_network_settings()
+    _sync_state_async("admin_relay")
     flash("مسیر اتصال ذخیره و اعمال شد ✓ — دوباره تست اتصال را بگیرید.")
+    return redirect(url_for("admin"))
+
+
+# ---------- انتقال ۱-کلیک سرور Railway (بکاپ/بازیابی ابری و فایل) ----------
+@app.route("/admin/cloud-backup", methods=["POST"])
+def admin_cloud_backup():
+    r = require_admin()
+    if r:
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    try:
+        res = sync_state_to_cloud(reason="manual")
+        return jsonify(res)
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)[:250]}), 500
+
+
+@app.route("/admin/cloud-restore", methods=["POST"])
+def admin_cloud_restore():
+    r = require_admin()
+    if r:
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    res = auto_hydrate_from_cloud(force=True)
+    return jsonify(res), (200 if res.get("ok") else 500)
+
+
+@app.route("/admin/migration-bundle")
+def admin_migration_bundle():
+    """خروجی آماده برای انتقال ۱-کلیک به سرور Railway جدید:
+    متغیر تک‌خطی BOOTSTRAP_CONFIG + متن کامل Raw Editor + وضعیت بکاپ روی سایت."""
+    r = require_admin()
+    if r:
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    pub = current_pub_cfg()
+    boot = publisher.bootstrap_string(pub)
+    renv = _collect_runtime_env()
+    # ساخت بلوک آماده برای Railway Raw Editor
+    minimal_lines = []
+    if boot:
+        minimal_lines.append(f"BOOTSTRAP_CONFIG={boot}")
+    minimal_lines.append(f"SECRET_KEY={SECRET_KEY}")
+    minimal_lines.append("DATA_DIR=/data")
+
+    full_lines = []
+    if pub.get("endpoint_url"):
+        full_lines.append(f"PUBLISH_ENDPOINT_URL={pub['endpoint_url']}")
+    if pub.get("secret"):
+        full_lines.append(f"PUBLISH_SECRET={pub['secret']}")
+    full_lines.append(f"SECRET_KEY={SECRET_KEY}")
+    full_lines.append("DATA_DIR=/data")
+    for k in ("ADMIN_PASSWORD", "FTP_HOST", "FTP_PORT", "FTP_USER", "FTP_PASS",
+              "FTP_SECURE", "FTP_REMOTE_DIR", "MEDIA_PUBLIC_BASE_URL",
+              "MAX_MEDIA_MB", "VISION_ENABLED", "AI_API_BASE_URL", "AI_API_KEY", "AI_MODEL"):
+        if renv.get(k):
+            full_lines.append(f"{k}={renv[k]}")
+
+    cloud_info = {"checked": False}
+    if publisher.publish_enabled(pub):
+        try:
+            st = publisher.load_cloud_state(pub)
+            cloud_info = {
+                "checked": True,
+                "found": bool(st.get("found")),
+                "updated_at": st.get("updated_at"),
+                "db_messages": st.get("db_messages"),
+            }
+        except Exception as e:
+            cloud_info = {"checked": True, "error": str(e)[:150]}
+
+    return jsonify({
+        "ok": True,
+        "bootstrap_config": boot,
+        "minimal_env": "\n".join(minimal_lines),
+        "full_env": "\n".join(full_lines),
+        "worker_paused": is_locally_paused(),
+        "cloud": cloud_info,
+    })
+
+
+@app.route("/admin/pause-local", methods=["POST"])
+def admin_pause_local():
+    """توقف/ادامه موقت ورکر فقط روی همین سرور (بدون تغییر live_listen در بکاپ ابری)."""
+    r = require_admin()
+    if r:
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    if request.is_json and "paused" in request.json:
+        target = bool(request.json["paused"])
+    else:
+        target = not is_locally_paused()
+    set_locally_paused(target)
+    return jsonify({"ok": True, "worker_paused": target})
+
+
+@app.route("/admin/export-backup")
+def admin_export_backup():
+    """دانلود فایل JSON بکاپ کامل تنظیمات، سشن تلگرام و متغیرها."""
+    r = require_admin()
+    if r:
+        return r
+    from flask import Response
+    data = json.dumps(build_cloud_state(), ensure_ascii=False, indent=2)
+    fname = f"tg-archive-backup-{time.strftime('%Y%m%d-%H%M')}.json"
+    return Response(
+        data,
+        mimetype="application/json; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename={fname}"},
+    )
+
+
+@app.route("/admin/import-backup", methods=["POST"])
+def admin_import_backup():
+    """بازیابی تنظیمات و سشن از فایل JSON بکاپ."""
+    r = require_admin()
+    if r:
+        return r
+    f = request.files.get("backup_file")
+    if not f:
+        flash("فایلی انتخاب نشده است.")
+        return redirect(url_for("admin"))
+    try:
+        parsed = json.loads(f.read().decode("utf-8"))
+        cs = parsed.get("settings") or {}
+        renv = parsed.get("runtime_env") or {}
+        merged = dict(cs)
+        if renv:
+            merged["runtime_env"] = renv
+        store.save_settings(merged)
+        apply_network_settings()
+        _sync_state_async("import_backup")
+        flash("بکاپ با موفقیت بازیابی شد ✓")
+    except Exception as e:
+        flash(f"خطا در خواندن فایل بکاپ: {e}")
     return redirect(url_for("admin"))
 
 
@@ -1467,6 +1783,7 @@ def tg_signin():
         s = store.get_settings()
         s["tg_session"] = res["session"]
         store.save_settings(s)
+        _sync_state_async("tg_signin")
         session.pop("tg_tmp", None)
         flash(f"ورود موفق ({res.get('name', '').strip()}) و ذخیره سشن ✓")
     else:

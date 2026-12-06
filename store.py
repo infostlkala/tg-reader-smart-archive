@@ -25,6 +25,9 @@ DEFAULT_SETTINGS = {
     "ai_api_key": "",              # کلید API
     "ai_model": "",                # نام مدل مثل gpt-6-luna
     "ai_vision": True,             # تحلیل بینایی عکس (روشن/خاموش)
+    # برای انتقال ۱-کلیک سرور Railway (جایگزین خودکار متغیرهای محیطی هنگام بازیابی از سایت)
+    "runtime_env": {},
+    "last_cloud_backup": "",
 }
 
 
@@ -200,6 +203,15 @@ class Store:
                 return msgs[: max(1, int(limit))]
             except Exception:
                 return []
+
+    def total_count(self) -> int:
+        with self._lock:
+            try:
+                with self._connect() as conn:
+                    row = conn.execute("SELECT COUNT(*) AS cnt FROM messages").fetchone()
+                    return int(row["cnt"]) if row else 0
+            except Exception:
+                return 0
 
     def count(self, channel: str) -> int:
         with self._lock:

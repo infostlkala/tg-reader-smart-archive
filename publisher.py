@@ -33,19 +33,77 @@ PAYLOAD_KEYS = (
 )
 
 
-def publish_config() -> dict:
+def _parse_bootstrap_env() -> tuple:
+    """پشتیبانی از متغیر تک‌خطی BOOTSTRAP_CONFIG با فرمت:
+    https://example.com/tg-receiver.php|<PUBLISH_SECRET>
+    تا هنگام انتقال به سرور Railway جدید فقط همین یک متغیر کافی باشد."""
+    raw = (os.environ.get("BOOTSTRAP_CONFIG") or "").strip()
+    if "|" in raw:
+        ep, sec = raw.split("|", 1)
+        return ep.strip(), sec.strip()
+    return "", ""
+
+
+def publish_config(fallback_env: dict | None = None) -> dict:
+    fb = fallback_env if isinstance(fallback_env, dict) else {}
+    boot_ep, boot_sec = _parse_bootstrap_env()
+
+    def _val(key: str, default: str = "") -> str:
+        v = (os.environ.get(key) or "").strip()
+        if v:
+            return v
+        fv = (str(fb.get(key) or "")).strip()
+        return fv or default
+
+    endpoint_url = (os.environ.get("PUBLISH_ENDPOINT_URL") or "").strip() or boot_ep or (str(fb.get("PUBLISH_ENDPOINT_URL") or "")).strip()
+    secret = (os.environ.get("PUBLISH_SECRET") or "").strip() or boot_sec or (str(fb.get("PUBLISH_SECRET") or "")).strip()
     return {
-        "endpoint_url": (os.environ.get("PUBLISH_ENDPOINT_URL") or "").strip(),
-        "secret": (os.environ.get("PUBLISH_SECRET") or "").strip(),
-        "ftp_host": (os.environ.get("FTP_HOST") or "").strip(),
-        "ftp_port": int(os.environ.get("FTP_PORT") or 21),
-        "ftp_user": (os.environ.get("FTP_USER") or "").strip(),
-        "ftp_pass": (os.environ.get("FTP_PASS") or "").strip(),
-        "ftp_secure": (os.environ.get("FTP_SECURE") or "").strip() == "1",
-        "ftp_remote_dir": (os.environ.get("FTP_REMOTE_DIR") or "public_html/tg-media").strip().rstrip("/"),
-        "media_base_url": (os.environ.get("MEDIA_PUBLIC_BASE_URL") or "").strip().rstrip("/"),
-        "max_media_mb": float(os.environ.get("MAX_MEDIA_MB") or 40),
+        "endpoint_url": endpoint_url,
+        "secret": secret,
+        "ftp_host": _val("FTP_HOST"),
+        "ftp_port": int(_val("FTP_PORT", "21") or 21),
+        "ftp_user": _val("FTP_USER"),
+        "ftp_pass": _val("FTP_PASS"),
+        "ftp_secure": _val("FTP_SECURE", "0") == "1",
+        "ftp_remote_dir": _val("FTP_REMOTE_DIR", "public_html/tg-media").rstrip("/"),
+        "media_base_url": _val("MEDIA_PUBLIC_BASE_URL").rstrip("/"),
+        "max_media_mb": float(_val("MAX_MEDIA_MB", "40") or 40),
     }
+
+
+def bootstrap_string(cfg: dict | None = None) -> str:
+    cfg = cfg or publish_config()
+    if cfg["endpoint_url"] and cfg["secret"]:
+        return f"{cfg['endpoint_url']}|{cfg['secret']}"
+    return ""
+
+
+def save_cloud_state(state: dict, cfg: dict | None = None, key: str = "default") -> dict:
+    """ذخیره بکاپ کامل وضعیت سرور (تنظیمات، سشن تلگرام، متغیرهای FTP/AI) در دیتابیس سایت."""
+    cfg = cfg or publish_config()
+    if not publish_enabled(cfg):
+        raise RuntimeError("PUBLISH_ENDPOINT_URL/PUBLISH_SECRET ست نشده است.")
+    return _post_json(cfg, {"action": "save_state", "key": key, "state": state}, timeout=35, retries=2)
+
+
+def load_cloud_state(cfg: dict | None = None, key: str = "default") -> dict:
+    """خواندن آخرین وضعیت ذخیره‌شده از سایت برای راه‌اندازی خودکار سرور Railway جدید."""
+    cfg = cfg or publish_config()
+    if not publish_enabled(cfg):
+        raise RuntimeError("PUBLISH_ENDPOINT_URL/PUBLISH_SECRET ست نشده است.")
+    return _post_json(cfg, {"action": "load_state", "key": key}, timeout=35, retries=2)
+
+
+def fetch_cloud_messages(cfg: dict | None = None, channel: str = "", limit: int = 5000) -> list:
+    """دریافت پیام‌های ثبت‌شده در MySQL سایت برای پر کردن فوری SQLite روی سرور جدید."""
+    cfg = cfg or publish_config()
+    if not publish_enabled(cfg):
+        raise RuntimeError("PUBLISH_ENDPOINT_URL/PUBLISH_SECRET ست نشده است.")
+    payload = {"action": "export_messages", "limit": int(limit)}
+    if channel:
+        payload["channel"] = channel
+    res = _post_json(cfg, payload, timeout=60, retries=2)
+    return res.get("messages") or []
 
 
 def publish_enabled(cfg: dict | None = None) -> bool:

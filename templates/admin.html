@@ -112,6 +112,7 @@
   <button class="active" onclick="switchTab('dashboard', this)">📊 داشبورد</button>
   <button onclick="switchTab('channels', this)">📢 کانال‌ها</button>
   <button onclick="switchTab('ai', this)">🤖 هوش مصنوعی</button>
+  <button onclick="switchTab('migrate', this)">🚀 انتقال سرور</button>
   <button onclick="switchTab('settings', this)">⚙️ تنظیمات و شبکه</button>
 </div>
 
@@ -308,6 +309,69 @@
   </div>
 </div>
 
+<!-- ═══════ Migrate / 1-Click Railway Switch Tab ═══════ -->
+<div id="tab-migrate" style="display:none;">
+
+  <div class="admin-form" style="margin-bottom:16px;">
+    <h2 style="font-size:16px;">🚀 انتقال ۱-کلیک به سرور Railway جدید</h2>
+    <p style="color:#8fa0b8;font-size:13px;margin-bottom:14px;">
+      کل تنظیمات، سشن تلگرام، اطلاعات FTP، هوش مصنوعی و آرشیو پیام‌ها روی دیتابیس دائمی <b>stlkala.com</b> نگهداری می‌شود.
+      هنگام تعویض اکانت Railway، سرور جدید فقط با <b>یک متغیر تک‌خطی (<code>BOOTSTRAP_CONFIG</code>)</b> بالا می‌آید و خودش ظرف ۲ ثانیه همه‌چیز را بازیابی می‌کند — بدون لاگین مجدد تلگرام و بدون دانلود مجدد آرشیو!
+    </p>
+
+    <div class="session-status" id="cloud-status-box">
+      <div class="session-dot {{ 'on' if publish_on else 'off' }}"></div>
+      <span>وضعیت همگام‌سازی سایت: <b>{{ 'متصل ✓' if publish_on else 'غیرفعال' }}</b></span>
+      <span style="color:#26324c;">|</span>
+      <span>آخرین بکاپ ابری: <b id="last-backup-lbl">{{ last_cloud_backup or 'هنوز ثبت نشده' }}</b></span>
+      <span style="color:#26324c;">|</span>
+      <span>وضعیت ورکر این سرور: <b id="local-pause-lbl" style="color:{{ '#ef4444' if worker_paused else '#22c55e' }}">{{ 'متوقف برای انتقال ⏸' if worker_paused else 'فعال ▶' }}</b></span>
+    </div>
+
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
+      <button class="abtn abtn-primary" type="button" onclick="doCloudBackup()">☁️ ۱) ذخیره بکاپ کامل روی سایت</button>
+      <button class="abtn abtn-success" type="button" onclick="copyMigrationEnv('minimal')">📋 ۲) کپی متغیر تک‌خطی انتقال</button>
+      <a class="abtn abtn-primary" href="https://railway.com/new" target="_blank" rel="noopener">🚀 ۳) ساخت پروژه جدید در Railway ↗</a>
+      <button class="abtn abtn-danger" type="button" id="btn-pause-local" onclick="toggleLocalPause()">
+        {{ '▶ ادامه کار ورکر این سرور' if worker_paused else '⏸ توقف ورکر این سرور (قبل از خاموش کردن)' }}
+      </button>
+    </div>
+
+    <div id="migrate-msg" style="margin-bottom:12px;"></div>
+
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+      <button class="abtn abtn-secondary abtn-sm" type="button" onclick="loadMigrationBundle()">👁 نمایش متغیرهای انتقال (Raw Editor)</button>
+      <button class="abtn abtn-secondary abtn-sm" type="button" onclick="copyMigrationEnv('full')">📋 کپی کل .env کامل</button>
+      <button class="abtn abtn-secondary abtn-sm" type="button" onclick="doCloudRestore()">🔄 بازیابی فوری این سرور از سایت</button>
+      <a class="abtn abtn-secondary abtn-sm" href="{{ url_for('admin_export_backup') }}">📥 دانلود فایل بکاپ JSON</a>
+    </div>
+
+    <div id="migration-preview" style="display:none;margin-top:14px;">
+      <label>متن آماده برای پیست در Railway → Variables → Raw Editor (فقط ۳ خط!):</label>
+      <textarea id="minimal-env-box" dir="ltr" readonly style="min-height:85px;font-family:monospace;font-size:12px;"></textarea>
+      <label style="margin-top:10px;">یا نسخه کامل همه متغیرها (اختیاری):</label>
+      <textarea id="full-env-box" dir="ltr" readonly style="min-height:130px;font-family:monospace;font-size:12px;"></textarea>
+    </div>
+  </div>
+
+  <div class="admin-form" style="margin-bottom:16px;">
+    <h2 style="font-size:15px;">⚡ تعویض کاملاً خودکار از کامپیوتر شما (بدون دست زدن به پنل Railway)</h2>
+    <p style="color:#8fa0b8;font-size:13px;margin-bottom:8px;">
+      در پوشه پروژه فایل <code>switch-railway.bat</code> (یا <code>python switch_railway.py</code>) آماده شده است.
+      کافیست روی آن دابل‌کلیک کنید تا به‌صورت خودکار: بکاپ بگیرد ← ورکر سرور قدیم را متوقف کند ← وارد اکانت جدید Railway شود ← پروژه جدید بسازد ← متغیرها را ست کند ← دیپلوی بگیرد و سلامت سرور جدید را تأیید کند.
+    </p>
+  </div>
+
+  <div class="admin-form">
+    <h2 style="font-size:15px;">📂 بازیابی دستی از فایل JSON</h2>
+    <form method="post" action="{{ url_for('admin_import_backup') }}" enctype="multipart/form-data" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+      <input type="file" name="backup_file" accept=".json,application/json" required style="max-width:340px;">
+      <button class="abtn abtn-secondary" type="submit">📤 آپلود و بازیابی بکاپ</button>
+    </form>
+  </div>
+
+</div>
+
 <!-- ═══════ Settings Tab ═══════ -->
 <div id="tab-settings" style="display:none;">
 
@@ -433,10 +497,110 @@
 function switchTab(name, btn) {
   document.querySelectorAll('.admin-tabs button').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
-  ['dashboard','channels','ai','settings'].forEach(t => {
+  ['dashboard','channels','ai','migrate','settings'].forEach(t => {
     const el = document.getElementById('tab-' + t);
     if (el) el.style.display = t === name ? '' : 'none';
   });
+}
+
+// ═══════ 1-Click Server Switch / Cloud Backup ═══════
+let _cachedBundle = null;
+
+async function fetchMigrationBundle() {
+  const r = await fetch('{{ url_for("admin_migration_bundle") }}', {cache:'no-store'});
+  const d = await r.json();
+  if (!d.ok) throw new Error(d.error || 'خطا در دریافت اطلاعات انتقال');
+  _cachedBundle = d;
+  if (d.cloud && d.cloud.updated_at) {
+    const lbl = document.getElementById('last-backup-lbl');
+    if (lbl) lbl.textContent = d.cloud.updated_at + (d.cloud.db_messages ? ` (${d.cloud.db_messages} پیام روی سایت)` : '');
+  }
+  return d;
+}
+
+async function doCloudBackup() {
+  const box = document.getElementById('migrate-msg');
+  box.innerHTML = '<div class="admin-flash info"><span class="spinner"></span> در حال ذخیره بکاپ کامل (سشن تلگرام + تنظیمات + FTP/AI) روی سایت...</div>';
+  try {
+    const r = await fetch('{{ url_for("admin_cloud_backup") }}', {method: 'POST'});
+    const d = await r.json();
+    if (d.ok) {
+      document.getElementById('last-backup-lbl').textContent = d.updated_at || 'هم‌اکنون';
+      box.innerHTML = `<div class="admin-flash ok">✅ بکاپ کامل روی دیتابیس سایت ذخیره شد (${esc(d.bytes)} بایت) — سرور جدید آماده انتقال است!</div>`;
+    } else {
+      box.innerHTML = `<div class="admin-flash err">❌ ${esc(d.error)}</div>`;
+    }
+  } catch(e) {
+    box.innerHTML = `<div class="admin-flash err">❌ ${esc(e)}</div>`;
+  }
+}
+
+async function doCloudRestore() {
+  const box = document.getElementById('migrate-msg');
+  box.innerHTML = '<div class="admin-flash info"><span class="spinner"></span> در حال بازیابی تنظیمات و پیام‌ها از دیتابیس سایت...</div>';
+  try {
+    const r = await fetch('{{ url_for("admin_cloud_restore") }}', {method: 'POST'});
+    const d = await r.json();
+    if (d.ok) {
+      box.innerHTML = `<div class="admin-flash ok">✅ بازیابی انجام شد — تنظیمات: ${d.settings ? 'بله' : 'خیر'}، پیام‌های بازیابی‌شده: ${esc(d.messages || 0)}</div>`;
+    } else {
+      box.innerHTML = `<div class="admin-flash err">❌ ${esc(d.error)}</div>`;
+    }
+  } catch(e) {
+    box.innerHTML = `<div class="admin-flash err">❌ ${esc(e)}</div>`;
+  }
+}
+
+async function loadMigrationBundle() {
+  const box = document.getElementById('migrate-msg');
+  try {
+    const d = await fetchMigrationBundle();
+    document.getElementById('minimal-env-box').value = d.minimal_env || '';
+    document.getElementById('full-env-box').value = d.full_env || '';
+    document.getElementById('migration-preview').style.display = '';
+    if (d.cloud && !d.cloud.found) {
+      box.innerHTML = '<div class="admin-flash info">ℹ️ هنوز بکاپ ابری ثبت نشده — اول دکمه «۱) ذخیره بکاپ کامل روی سایت» را بزنید.</div>';
+    }
+  } catch(e) {
+    box.innerHTML = `<div class="admin-flash err">❌ ${esc(e)}</div>`;
+  }
+}
+
+async function copyMigrationEnv(mode) {
+  const box = document.getElementById('migrate-msg');
+  try {
+    const d = _cachedBundle || await fetchMigrationBundle();
+    const txt = mode === 'full' ? d.full_env : d.minimal_env;
+    if (!txt) throw new Error('متغیر انتقال آماده نیست');
+    await navigator.clipboard.writeText(txt);
+    box.innerHTML = `<div class="admin-flash ok">✅ ${mode === 'full' ? 'کل .env کامل' : 'متغیر تک‌خطی انتقال (۳ خط)'} در کلیپ‌بورد کپی شد! در سرور جدید Railway → Variables → Raw Editor پیست کنید.</div>`;
+  } catch(e) {
+    await loadMigrationBundle();
+    box.innerHTML = '<div class="admin-flash info">متن متغیرها پایین نمایش داده شد؛ مستقیم کپی کنید.</div>';
+  }
+}
+
+async function toggleLocalPause() {
+  const box = document.getElementById('migrate-msg');
+  try {
+    const r = await fetch('{{ url_for("admin_pause_local") }}', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    const d = await r.json();
+    if (d.ok) {
+      const lbl = document.getElementById('local-pause-lbl');
+      const btn = document.getElementById('btn-pause-local');
+      if (d.worker_paused) {
+        lbl.textContent = 'متوقف برای انتقال ⏸'; lbl.style.color = '#ef4444';
+        btn.textContent = '▶ ادامه کار ورکر این سرور';
+        box.innerHTML = '<div class="admin-flash ok">⏸ ورکر همین سرور متوقف شد (بکاپ ابری دست‌نخورده و فعال باقی ماند). حالا می‌توانید سرور جدید را بدون تداخل روشن کنید.</div>';
+      } else {
+        lbl.textContent = 'فعال ▶'; lbl.style.color = '#22c55e';
+        btn.textContent = '⏸ توقف ورکر این سرور (قبل از خاموش کردن)';
+        box.innerHTML = '<div class="admin-flash ok">▶ ورکر این سرور دوباره فعال شد.</div>';
+      }
+    }
+  } catch(e) {
+    box.innerHTML = `<div class="admin-flash err">❌ ${esc(e)}</div>`;
+  }
 }
 
 function esc(s) {
