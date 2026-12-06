@@ -1,12 +1,128 @@
-{% extends "base.html" %}
-{% block title %}ورود مدیر{% endblock %}
-{% block content %}
-<div class="card" style="max-width:380px;margin:60px auto;">
-  <h2>🔐 ورود مدیر</h2>
-  <form method="post">
-    <label for="password">رمز مدیریت (ADMIN_PASSWORD)</label>
-    <input type="password" id="password" name="password" required>
-    <button class="btn" type="submit">ورود</button>
-  </form>
-</div>
-{% endblock %}
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ورود به پنل مدیریت — آرشیو هوشمند STL Kala</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    font-family: Vazirmatn, Tahoma, sans-serif;
+    color: #e2e8f0;
+    background:
+      radial-gradient(circle at 20% 20%, rgba(59, 130, 246, .18), transparent 40%),
+      radial-gradient(circle at 80% 80%, rgba(139, 92, 246, .16), transparent 42%),
+      #080c14;
+  }
+  .login-card {
+    width: 100%;
+    max-width: 410px;
+    background: rgba(15, 23, 42, .88);
+    backdrop-filter: blur(18px);
+    border: 1px solid rgba(148, 163, 184, .16);
+    border-radius: 22px;
+    padding: 34px 30px;
+    box-shadow: 0 24px 70px rgba(0, 0, 0, .55);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 24px;
+  }
+  .brand-ic {
+    width: 46px;
+    height: 46px;
+    border-radius: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 22px;
+    background: linear-gradient(135deg, #3b82f6, #8b5cf6);
+    box-shadow: 0 10px 25px rgba(59, 130, 246, .35);
+  }
+  .brand h1 { font-size: 19px; font-weight: 800; color: #fff; }
+  .brand p { font-size: 12.5px; color: #94a3b8; margin-top: 2px; }
+  .flash {
+    background: rgba(239, 68, 68, .14);
+    border: 1px solid rgba(239, 68, 68, .35);
+    color: #fca5a5;
+    padding: 10px 14px;
+    border-radius: 12px;
+    font-size: 13px;
+    margin-bottom: 16px;
+  }
+  label { display: block; font-size: 13px; font-weight: 600; color: #cbd5e1; margin-bottom: 8px; }
+  input[type=password] {
+    width: 100%;
+    padding: 12px 14px;
+    border-radius: 12px;
+    border: 1px solid rgba(148, 163, 184, .2);
+    background: rgba(8, 12, 20, .85);
+    color: #fff;
+    font-size: 15px;
+    font-family: inherit;
+    transition: border-color .15s, box-shadow .15s;
+  }
+  input[type=password]:focus {
+    outline: none;
+    border-color: #3b82f6;
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, .2);
+  }
+  button {
+    width: 100%;
+    margin-top: 18px;
+    padding: 12px;
+    border: none;
+    border-radius: 12px;
+    background: linear-gradient(90deg, #3b82f6, #8b5cf6);
+    color: #fff;
+    font-family: inherit;
+    font-size: 14.5px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: transform .12s, filter .15s;
+  }
+  button:hover { filter: brightness(1.1); transform: translateY(-1px); }
+  .back {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 18px;
+    font-size: 12.5px;
+  }
+  .back a { color: #94a3b8; text-decoration: none; }
+  .back a:hover { color: #60a5fa; }
+</style>
+</head>
+<body>
+  <div class="login-card">
+    <div class="brand">
+      <div class="brand-ic">🖨️</div>
+      <div>
+        <h1>پنل مدیریت STL Kala</h1>
+        <p>آرشیو هوشمند کانال تلگرام و اتوماسیون انتشار</p>
+      </div>
+    </div>
+    {% with msgs = get_flashed_messages() %}
+      {% for m in msgs %}<div class="flash">❌ {{ m }}</div>{% endfor %}
+    {% endwith %}
+    <form method="post">
+      <label for="password">رمز عبور مدیریت</label>
+      <input type="password" id="password" name="password" placeholder="رمز مدیریت را وارد کنید..." autofocus required>
+      <button type="submit">🔐 ورود به داشبورد</button>
+    </form>
+    <div class="back">
+      <a href="{{ url_for('index') }}">← بازگشت به آرشیو</a>
+      <a href="https://stlkala.com/gallery.php" target="_blank" rel="noopener">گالری سایت ↗</a>
+    </div>
+  </div>
+</body>
+</html>

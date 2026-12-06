@@ -5,6 +5,7 @@ import json
 import socket
 import threading
 import time
+from collections import deque, Counter
 
 try:  # fcntl فقط روی لینوکس است؛ روی ویندوز قفل ساده کافی است
     import fcntl
@@ -35,6 +36,18 @@ TG_SESSION_ENV  = os.environ.get("TG_SESSION", "")  # اختیاری: سشن آ�
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
 store = Store(DATA_DIR)
+
+# ---------- بافر لاگ زنده برای کنسول پنل مدیریت ----------
+_log_lock = threading.Lock()
+_log_buffer = deque(maxlen=250)
+
+
+def _log(tag: str, message: str, level: str = "info"):
+    ts = time.strftime("%H:%M:%S")
+    entry = {"ts": ts, "tag": tag, "level": level, "msg": str(message)[:400]}
+    with _log_lock:
+        _log_buffer.append(entry)
+    print(f"[{tag}] {message}", flush=True)
 
 # ---------- متغیرهای هوش مصنوعی (پیش‌فرض از محیط، قابل بازنویسی از پنل) ----------
 AI_API_BASE_URL = (os.environ.get("AI_API_BASE_URL") or "").strip().rstrip("/")
@@ -459,13 +472,14 @@ _worker_lock_fh = None
 
 def _worker_loop():
     """حلقه پس‌زمینه: هر refresh_interval ثانیه همه کانال‌ها را چک می‌کند."""
+    _log("worker", "حلقه خودکار دریافت پیام‌ها فعال شد", "ok")
     while True:
         s = store.get_settings()
         if s.get("live_listen", True) and not is_locally_paused():
             for ch in s.get("channels", []):
                 r = do_fetch(ch)
-                print(f"[worker] @{ch}: new={r.get('new')} err={r.get('error', '-')}",
-                      flush=True)
+                lvl = "err" if r.get("error") else ("ok" if r.get("new") else "info")
+                _log("worker", f"@{ch}: new={r.get('new')} pub={r.get('published', 0)} grp={r.get('grouped', 0)} err={r.get('error', '-')}", lvl)
         time.sleep(max(15, int(s.get("refresh_interval", 60))))
 
 
@@ -847,7 +861,16 @@ def admin_save():
 
 # ---------- وضعیت کار دریافت پس‌زمینه (دریافت دستی به‌صورت async) ----------
 _job_lock = threading.Lock()
-_job_state = {"running": False, "channel": "", "result": None, "started": 0.0}
+_job_state = {"running": False, "channel": "", "result": None, "started": 0.0,
+              "done": 0, "total": 0, "detail": ""}
+
+
+def _job_progress(done: int, total: int, detail: str = ""):
+    with _job_lock:
+        if _job_state.get("running"):
+            _job_state["done"] = int(done)
+            _job_state["total"] = int(total)
+            _job_state["detail"] = str(detail)[:140]
 
 
 def _run_fetch_job(channel: str, full_history: bool = False):
@@ -936,12 +959,15 @@ def admin_republish():
         # ارسال دسته‌ای در بسته‌های ۳۰تایی (با fallback خودکار به ارسال تکی در publisher)
         for i in range(0, len(payloads), 30):
             chunk = payloads[i:i + 30]
+            _job_progress(i, len(payloads), f"ارسال دسته {i // 30 + 1}")
             try:
                 res = publisher.post_metadata_batch(chunk, pub_cfg, chunk_size=30)
                 ok += int(res.get("stored") or len(chunk))
             except Exception as pe:
                 fail += len(chunk)
-                print(f"[republish] @{channel} chunk {i}: {pe}", flush=True)
+                _log("republish", f"@{channel} chunk {i}: {pe}", "err")
+        _job_progress(len(payloads), len(payloads), "کامل شد")
+        _log("republish", f"@{channel}: published={ok} fail={fail} ai={ai_ok}", "ok" if fail == 0 else "warn")
         with _job_lock:
             _job_state = {"running": False, "channel": channel, "started": 0,
                           "result": {"ok": fail == 0 or ok > 0, "new": len(msgs), "published": ok,
@@ -999,8 +1025,12 @@ def admin_job_status():
         st = dict(_job_state)
     if st.get("running"):
         elapsed = round(time.time() - st.get("started", time.time()))
+        done = int(st.get("done") or 0)
+        total = int(st.get("total") or 0)
+        pct = round((done / total) * 100, 1) if total > 0 else min(round((elapsed / 300) * 100, 1), 95)
         return jsonify({"running": True, "channel": st.get("channel"),
-                        "elapsed": elapsed})
+                        "elapsed": elapsed, "done": done, "total": total,
+                        "percent": pct, "detail": st.get("detail") or ""})
     return jsonify({"running": False, "channel": st.get("channel"),
                     "result": st.get("result")})
 
@@ -1571,7 +1601,9 @@ def admin_clean_archives():
     channel = (request.form.get("channel") or _default_channel()).strip().lstrip("@")
     raw_limit = int(request.form.get("limit", 100) or 0)
     limit = 10**9 if raw_limit <= 0 else min(raw_limit, 1000)
-    force = request.form.get("force") == "1"
+    force_raw = (request.form.get("force") or "").strip().lower()
+    force = force_raw in ("1", "all", "true")
+    force_all = force_raw == "all"
     with _job_lock:
         if _job_state.get("running"):
             return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ کمی صبر کنید."))
@@ -1595,10 +1627,9 @@ def admin_clean_archives():
             if not products.is_file_post(m) or not m.get("media_url"):
                 continue
             cur_name = m.get("media_name") or os.path.basename((m.get("media_path") or "").split("?")[0])
-            already_clean = bool(m.get("archive_cleaned")) or (
-                not force and archive_cleaner.is_already_branded_zip(cur_name)
-            )
-            if already_clean and not force:
+            if m.get("archive_cleaned") and not force_all:
+                continue
+            if not force and archive_cleaner.is_already_branded_zip(cur_name):
                 continue
             targets.append(m)
             if len(targets) >= limit:
@@ -1610,7 +1641,8 @@ def admin_clean_archives():
         base_dir = (pub_cfg.get("ftp_remote_dir") or "").strip().strip("/")
         updated = []
 
-        for m in targets:
+        for idx, m in enumerate(targets, 1):
+            _job_progress(idx - 1, len(targets), f"#{m.get('id')} — {(m.get('media_name') or '')[:45]}")
             tmp_dir = _tf.mkdtemp(prefix="tg-clean-")
             try:
                 old_rel = (m.get("media_path") or "").lstrip("/")
@@ -1664,10 +1696,12 @@ def admin_clean_archives():
                 publisher.post_metadata(publisher.build_payload(m, channel=channel), pub_cfg)
                 cleaned += 1
                 stripped_total += len(res.get("removed") or [])
-                print(f"[clean-archives] #{m['id']}: stripped={res.get('removed')} -> {new_name}", flush=True)
+                _log("clean-archives", f"#{m['id']}: stripped={res.get('removed')} -> {new_name}", "ok")
+                _job_progress(idx, len(targets), f"✓ {new_name[:45]}")
             except Exception as ce:
                 failed += 1
-                print(f"[clean-archives] #{m.get('id')} err: {str(ce)[:150]}", flush=True)
+                _log("clean-archives", f"#{m.get('id')} err: {str(ce)[:150]}", "err")
+                _job_progress(idx, len(targets), f"✕ #{m.get('id')}")
             finally:
                 _sh.rmtree(tmp_dir, ignore_errors=True)
 
@@ -1680,6 +1714,315 @@ def admin_clean_archives():
     threading.Thread(target=job, daemon=True).start()
     flash(f"پاک‌سازی و زیپ مجدد فایل‌های @{channel} شروع شد؛ نتیجه را از «وضعیت کار» ببینید.")
     return redirect(url_for("admin"))
+
+
+# ---------- APIهای پیشرفته پنل مدیریت (آمار، لاگ زنده، مدیریت و ویرایش محصولات) ----------
+def _collect_channel_products(channel: str) -> list:
+    """تجمیع پیام‌های کانال به لیست ساختاریافته محصولات (مرتب از جدید به قدیم)."""
+    msgs = store.get_messages(channel, 10**9)
+    by_folder = {}
+    for m in msgs:
+        pf = (m.get("product_folder") or "").strip()
+        if pf and m.get("media_url"):
+            by_folder.setdefault(pf, []).append(m)
+
+    bad_titles = {"تصویر تلگرام", "فایل تلگرام", "ویدئو تلگرام", "تصویر بدون توضیح",
+                  "سند نامشخص", "بدون عنوان", "پیام تلگرام"}
+    cards = []
+    for folder, members in by_folder.items():
+        newest = max((int(m["id"]) for m in members), default=0)
+        file_m = next((m for m in members if products.is_file_post(m)), None)
+        cover_m = next((m for m in members if m.get("has_media") == "photo" and m.get("media_url")), None)
+        if not cover_m:
+            cover_m = next((m for m in members if m.get("has_media") == "video" and m.get("media_url")), None)
+        title = ""
+        for m in members:
+            t = (m.get("title") or "").strip()
+            if t and t not in bad_titles and not t.startswith("http") and not t.lower().endswith(
+                    (".jpg", ".jpeg", ".png", ".mp4", ".zip", ".stl", ".3mf", ".rar", ".7z")):
+                title = t
+                break
+        if not title:
+            cap_m = next((m for m in members if (m.get("text") or "").strip()), None)
+            title = (cap_m["text"].strip().splitlines()[0][:75] if cap_m else
+                     archive_cleaner.clean_english_slug(folder, folder).replace("-", " "))
+        desc = next(((m.get("description") or "").strip() for m in members
+                     if len((m.get("description") or "").strip()) > 10), "")
+        cat = next(((m.get("category") or "").strip() for m in members
+                    if (m.get("category") or "").strip() and m.get("category") != "سایر"), "مدل سه‌بعدی")
+        tags = []
+        seen_t = set()
+        for m in members:
+            for tg in (m.get("tags") or []):
+                tg = str(tg).strip()
+                if tg and tg not in seen_t:
+                    seen_t.add(tg)
+                    tags.append(tg)
+        ai_gen = any(m.get("ai_status") == "generated" for m in members)
+        file_name = (file_m.get("media_name") or "") if file_m else ""
+        is_cleaned = bool(file_m and (file_m.get("archive_cleaned") or archive_cleaner.is_already_branded_zip(file_name)))
+        date_str = next(((m.get("date") or "")[:16].replace("T", " ") for m in members if m.get("date")), "")
+        cards.append({
+            "folder": folder,
+            "channel": channel,
+            "newest_id": newest,
+            "date": date_str,
+            "title": title,
+            "description": desc,
+            "category": cat,
+            "tags": tags[:8],
+            "media_count": len(members),
+            "cover_url": cover_m.get("media_url") if cover_m else "",
+            "cover_is_video": bool(cover_m and cover_m.get("has_media") == "video"),
+            "file_id": int(file_m["id"]) if file_m else None,
+            "file_name": file_name,
+            "file_url": file_m.get("media_url") if file_m else "",
+            "archive_cleaned": is_cleaned,
+            "ai_generated": ai_gen,
+            "tg_link": f"https://t.me/{channel}/{newest}",
+        })
+    cards.sort(key=lambda x: x["newest_id"], reverse=True)
+    return cards
+
+
+@app.route("/admin/stats")
+def admin_stats():
+    """آمار تحلیلی کامل برای داشبورد حرفه‌ای (پوشش AI، پوشش پاک‌سازی زیپ، نمودار دسته‌بندی و فعالیت روزانه)."""
+    r = require_admin()
+    if r:
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    s = store.get_settings()
+    channels = s.get("channels", [])
+    ch = (request.args.get("channel") or (channels[0] if channels else "morozprintm")).strip().lstrip("@")
+    msgs = store.get_messages(ch, 10**9)
+    total_msgs = len(msgs)
+    total_media = sum(1 for m in msgs if m.get("media_url"))
+    ai_gen = sum(1 for m in msgs if m.get("ai_status") == "generated")
+    file_msgs = [m for m in msgs if products.is_file_post(m) and m.get("media_url")]
+    cleaned_files = sum(
+        1 for m in file_msgs
+        if m.get("archive_cleaned") or archive_cleaner.is_already_branded_zip(m.get("media_name") or "")
+    )
+    cards = _collect_channel_products(ch)
+    cat_counts = Counter(c["category"] for c in cards).most_common(8)
+
+    # توزیع پست‌ها در ۱۴ روز اخیر
+    day_counts = Counter()
+    for m in msgs:
+        d = (m.get("date") or "")[:10]
+        if len(d) == 10 and d[4] == "-":
+            day_counts[d] += 1
+    recent_days = sorted(day_counts.items())[-12:]
+
+    pub = current_pub_cfg()
+    return jsonify({
+        "ok": True,
+        "channel": ch,
+        "total_messages": total_msgs,
+        "total_media": total_media,
+        "total_products": len(cards),
+        "total_files": len(file_msgs),
+        "cleaned_files": cleaned_files,
+        "cleaned_pct": round((cleaned_files / len(file_msgs)) * 100, 1) if file_msgs else 0,
+        "ai_generated": ai_gen,
+        "ai_pct": round((ai_gen / total_msgs) * 100, 1) if total_msgs else 0,
+        "products_with_ai": sum(1 for c in cards if c["ai_generated"]),
+        "categories": [{"name": k, "count": v} for k, v in cat_counts],
+        "daily": [{"day": k[5:], "count": v} for k, v in recent_days],
+        "status": {
+            "has_session": bool(s.get("tg_session") or TG_SESSION_ENV),
+            "publish_on": publisher.publish_enabled(pub),
+            "ftp_ready": bool(pub.get("ftp_host") and pub.get("ftp_user")),
+            "live_listen": bool(s.get("live_listen", True)),
+            "worker_paused": is_locally_paused(),
+            "ai_ready": ai_ready(),
+            "last_cloud_backup": s.get("last_cloud_backup") or "",
+        },
+    })
+
+
+@app.route("/admin/logs")
+def admin_logs():
+    """خروجی کنسول لاگ‌های زنده سرور."""
+    r = require_admin()
+    if r:
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    q = (request.args.get("q") or "").strip().lower()
+    lvl = (request.args.get("level") or "").strip().lower()
+    with _log_lock:
+        entries = list(_log_buffer)
+    if q:
+        entries = [e for e in entries if q in e["msg"].lower() or q in e["tag"].lower()]
+    if lvl:
+        entries = [e for e in entries if e["level"] == lvl]
+    return jsonify({"ok": True, "entries": entries[-150:]})
+
+
+@app.route("/admin/products")
+def admin_products_list():
+    """لیست صفحه‌بندی‌شده و قابل جستجو از محصولات برای مدیریت و ویرایش مستقیم در پنل."""
+    r = require_admin()
+    if r:
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    ch = (request.args.get("channel") or _default_channel()).strip().lstrip("@")
+    q = (request.args.get("q") or "").strip().lower()
+    flt = (request.args.get("filter") or "all").strip().lower()
+    page = max(1, int(request.args.get("page", 1) or 1))
+    per_page = min(50, max(6, int(request.args.get("per_page", 18) or 18)))
+
+    cards = _collect_channel_products(ch)
+    out = []
+    for c in cards:
+        if flt == "ai" and not c["ai_generated"]:
+            continue
+        if flt == "no_ai" and c["ai_generated"]:
+            continue
+        if flt == "cleaned" and not c["archive_cleaned"]:
+            continue
+        if flt == "uncleaned" and (c["archive_cleaned"] or not c["file_url"]):
+            continue
+        if q:
+            hay = f"{c['title']} {c['description']} {c['folder']} {c['file_name']} {' '.join(c['tags'])} {c['newest_id']}".lower()
+            if q not in hay:
+                continue
+        out.append(c)
+
+    total = len(out)
+    pages = max(1, (total + per_page - 1) // per_page)
+    page = min(page, pages)
+    slice_items = out[(page - 1) * per_page: page * per_page]
+    return jsonify({
+        "ok": True, "channel": ch, "total": total, "page": page, "pages": pages,
+        "items": slice_items,
+    })
+
+
+@app.route("/admin/product/edit", methods=["POST"])
+def admin_product_edit():
+    """ویرایش مستقیم عنوان، توضیح، دسته‌بندی و تگ‌های یک محصول و همگام‌سازی فوری با سایت."""
+    r = require_admin()
+    if r:
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    data = request.get_json(silent=True) or {}
+    ch = (data.get("channel") or _default_channel()).strip().lstrip("@")
+    folder = (data.get("folder") or "").strip()
+    if not folder:
+        return jsonify({"ok": False, "error": "شناسه پوشه محصول الزامی است"}), 400
+    title = (data.get("title") or "").strip()[:200]
+    desc = (data.get("description") or "").strip()[:1500]
+    cat = (data.get("category") or "").strip()[:80]
+    raw_tags = data.get("tags")
+    if isinstance(raw_tags, str):
+        tags = [x.strip()[:50] for x in raw_tags.replace("،", ",").split(",") if x.strip()][:12]
+    elif isinstance(raw_tags, list):
+        tags = [str(x).strip()[:50] for x in raw_tags if str(x).strip()][:12]
+    else:
+        tags = None
+
+    msgs = store.get_messages(ch, 10**9)
+    members = [m for m in msgs if (m.get("product_folder") or "").strip() == folder]
+    if not members:
+        return jsonify({"ok": False, "error": "محصول یافت نشد"}), 404
+
+    payloads = []
+    for m in members:
+        if title:
+            m["title"] = title
+        if desc is not None:
+            m["description"] = desc
+        if cat:
+            m["category"] = cat
+        if tags is not None:
+            m["tags"] = tags
+        m["ai_status"] = "generated"
+        m.pop("ai_error", None)
+        payloads.append(publisher.build_payload(m, channel=ch))
+
+    store.upsert_messages(ch, members)
+    synced = False
+    sync_err = ""
+    pub = current_pub_cfg()
+    if publisher.publish_enabled(pub):
+        try:
+            publisher.post_metadata_batch(payloads, pub, chunk_size=30)
+            synced = True
+        except Exception as e:
+            sync_err = str(e)[:150]
+    _log("product-edit", f"@{ch}/{folder} -> '{title[:40]}' (synced={synced})", "ok" if synced else "warn")
+    return jsonify({"ok": True, "updated": len(members), "synced": synced, "sync_error": sync_err})
+
+
+@app.route("/admin/product/ai-enrich", methods=["POST"])
+def admin_product_ai_enrich():
+    """تولید فوری عنوان، توضیح، دسته‌بندی و تگ فارسی برای یک محصول مشخص با AI و ارسال به سایت."""
+    r = require_admin()
+    if r:
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    data = request.get_json(silent=True) or {}
+    ch = (data.get("channel") or _default_channel()).strip().lstrip("@")
+    folder = (data.get("folder") or "").strip()
+    if not folder:
+        return jsonify({"ok": False, "error": "پوشه محصول مشخص نیست"}), 400
+    _ai = ai_cfg()
+    if not (_ai["base_url"] and _ai["api_key"] and _ai["model"]):
+        return jsonify({"ok": False, "error": "تنظیمات هوش مصنوعی کامل نیست"}), 400
+
+    msgs = store.get_messages(ch, 10**9)
+    members = [m for m in msgs if (m.get("product_folder") or "").strip() == folder]
+    if not members:
+        return jsonify({"ok": False, "error": "محصول یافت نشد"}), 404
+
+    cap = next((m for m in members if (m.get("text") or "").strip()), None)
+    file_m = next((m for m in members if products.is_file_post(m)), None)
+    zip_name = (file_m.get("media_name") or "") if file_m else ""
+    try:
+        meta = products._call_ai(
+            "Caption/filename of a 3D-printing product post (Russian/English/Persian). "
+            "Return ONLY valid JSON: {\"title\": \"عنوان فارسی کوتاه و دقیق\", "
+            "\"description\": \"توضیح فارسی ۱-۲ جمله‌ای\", "
+            "\"category\": \"مدل سه‌بعدی\", "
+            "\"tags\": [\"۳ تا ۵ تگ فارسی\"]}. Input: "
+            + json.dumps({"caption": (cap.get("text") or "")[:600] if cap else "",
+                          "filename": zip_name or folder}, ensure_ascii=False),
+            _ai["base_url"], _ai["api_key"], _ai["model"])
+    except Exception as e:
+        _log("product-ai", f"{folder} failed: {str(e)[:120]}", "err")
+        return jsonify({"ok": False, "error": str(e)[:200]}), 500
+
+    payloads = []
+    for m in members:
+        if meta.get("title"):
+            m["title"] = str(meta["title"])[:200]
+        if meta.get("description"):
+            m["description"] = str(meta["description"])[:1500]
+        if meta.get("category"):
+            m["category"] = str(meta["category"])[:80]
+        if isinstance(meta.get("tags"), list) and meta["tags"]:
+            m["tags"] = [str(x)[:50] for x in meta["tags"][:12]]
+        m["ai_status"] = "generated"
+        m.pop("ai_error", None)
+        payloads.append(publisher.build_payload(m, channel=ch))
+
+    store.upsert_messages(ch, members)
+    pub = current_pub_cfg()
+    if publisher.publish_enabled(pub):
+        publisher.post_metadata_batch(payloads, pub, chunk_size=30)
+    _log("product-ai", f"@{ch}/{folder} -> {meta.get('title', '')[:45]}", "ok")
+    return jsonify({"ok": True, "meta": meta})
+
+
+@app.route("/admin/toggle-live", methods=["POST"])
+def admin_toggle_live():
+    """روشن/خاموش کردن سریع دریافت خودکار از نوار بالای پنل."""
+    r = require_admin()
+    if r:
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    s = store.get_settings()
+    new_val = not bool(s.get("live_listen", True))
+    store.save_settings({"live_listen": new_val})
+    _sync_state_async("toggle_live")
+    _log("worker", f"live_listen -> {'ON' if new_val else 'OFF'}", "info")
+    return jsonify({"ok": True, "live_listen": new_val})
 
 
 @app.route("/admin/migrate-media", methods=["POST"])
