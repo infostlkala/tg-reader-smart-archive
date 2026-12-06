@@ -46,6 +46,11 @@ class Store:
     def _init_db(self):
         os.makedirs(self.data_dir, exist_ok=True)
         with self._connect() as conn:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+            except sqlite3.Error:
+                pass
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS messages (
                     channel TEXT NOT NULL,
@@ -65,6 +70,7 @@ class Store:
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_category ON messages(category)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(date)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(channel)")
         # مهاجرت یک‌باره پیام‌های JSON نسخه قبلی به SQLite، بدون حذف فایل‌های قدیمی.
         try:
             for filename in os.listdir(self.msg_dir):
@@ -119,33 +125,33 @@ class Store:
         safe = "".join(c for c in channel if c.isalnum() or c in "-_.")
         return os.path.join(self.msg_dir, f"{safe}.json")
 
-    def upsert_messages(self, channel: str, msgs: list) -> int:
+    def upsert_messages(self, channel: str, msgs: list, sync_json: bool = False) -> int:
         """افزودن/به‌روزرسانی پیام‌ها (بدون تکرار) و برگرداندن تعداد پیام‌های جدید."""
         if not msgs:
             return 0
         with self._lock:
-            path = self._msg_path(channel)
-            existing = {}
-            if os.path.exists(path):
-                try:
-                    with open(path, encoding="utf-8") as f:
-                        existing = {str(m["id"]): m for m in json.load(f)}
-                except Exception:
-                    existing = {}
+            ch = str(channel)
             new_count = 0
-            for m in msgs:
-                mid = str(m.get("id"))
-                if mid and mid not in existing:
-                    new_count += 1
-                if mid:
-                    existing[mid] = m
-            merged = sorted(existing.values(), key=lambda m: int(m["id"]), reverse=True)
-            max_stored = self.get_settings().get("max_stored", 2000)
-            merged = merged[: max(1, int(max_stored))]
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(merged, f, ensure_ascii=False)
             with self._connect() as conn:
+                ids = [str(m.get("id")) for m in msgs if m.get("id") is not None]
+                existing_ids = set()
+                if ids:
+                    # بررسی تعداد پیام‌های واقعاً جدید در SQLite
+                    for i in range(0, len(ids), 400):
+                        chunk = ids[i:i + 400]
+                        placeholders = ",".join("?" for _ in chunk)
+                        rows = conn.execute(
+                            f"SELECT message_id FROM messages WHERE channel=? AND message_id IN ({placeholders})",
+                            [ch] + chunk,
+                        ).fetchall()
+                        existing_ids.update(r["message_id"] for r in rows)
                 for m in msgs:
+                    mid = str(m.get("id")) if m.get("id") is not None else ""
+                    if not mid:
+                        continue
+                    if mid not in existing_ids:
+                        new_count += 1
+                        existing_ids.add(mid)
                     conn.execute("""
                         INSERT INTO messages
                         (channel, message_id, date, title, description, category,
@@ -157,11 +163,20 @@ class Store:
                           media_name=excluded.media_name, media_path=excluded.media_path,
                           source_link=excluded.source_link, payload_json=excluded.payload_json,
                           updated_at=CURRENT_TIMESTAMP
-                    """, (str(channel), str(m.get("id")), m.get("date"), m.get("title"),
+                    """, (ch, mid, m.get("date"), m.get("title"),
                           m.get("description") or m.get("text"), m.get("category"),
                           m.get("has_media") if isinstance(m.get("has_media"), str) else None,
                           m.get("media_name"), m.get("media_path"), m.get("link"),
                           json.dumps(m, ensure_ascii=False)))
+            # بازنویسی فایل JSON فقط وقتی صراحتاً درخواست شود (جلوگیری از I/O سنگین در حلقه‌ها)
+            if sync_json:
+                try:
+                    max_stored = max(1, int(self.get_settings().get("max_stored", 2000)))
+                    recent = self.get_messages(ch, limit=max_stored)
+                    with open(self._msg_path(ch), "w", encoding="utf-8") as f:
+                        json.dump(recent, f, ensure_ascii=False)
+                except Exception:
+                    pass
             return new_count
 
     def get_messages(self, channel: str, limit: int = 50) -> list:
@@ -187,8 +202,57 @@ class Store:
                 return []
 
     def count(self, channel: str) -> int:
-        return len(self.get_messages(channel, limit=10**9))
+        with self._lock:
+            try:
+                with self._connect() as conn:
+                    row = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM messages WHERE channel=?",
+                        (str(channel),),
+                    ).fetchone()
+                    return int(row["cnt"]) if row else 0
+            except Exception:
+                return len(self.get_messages(channel, limit=10**9))
+
+    def product_count(self, channel: str) -> int:
+        """تعداد محصولات یکتای گروه‌بندی‌شده (product_folder متمایز)."""
+        with self._lock:
+            try:
+                with self._connect() as conn:
+                    row = conn.execute(
+                        "SELECT COUNT(DISTINCT json_extract(payload_json, '$.product_folder')) AS cnt "
+                        "FROM messages WHERE channel=? "
+                        "AND json_extract(payload_json, '$.product_folder') IS NOT NULL "
+                        "AND json_extract(payload_json, '$.product_folder') != ''",
+                        (str(channel),),
+                    ).fetchone()
+                    return int(row["cnt"]) if row else 0
+            except Exception:
+                folders = {m.get("product_folder") for m in self.get_messages(channel, 10**9)
+                           if m.get("product_folder")}
+                return len(folders)
+
+    def oldest_id(self, channel: str):
+        with self._lock:
+            try:
+                with self._connect() as conn:
+                    row = conn.execute(
+                        "SELECT MIN(CAST(message_id AS INTEGER)) AS mid FROM messages WHERE channel=?",
+                        (str(channel),),
+                    ).fetchone()
+                    return int(row["mid"]) if row and row["mid"] is not None else None
+            except Exception:
+                msgs = self.get_messages(channel, limit=10**9)
+                return min((int(m["id"]) for m in msgs), default=None)
 
     def latest_id(self, channel: str):
-        msgs = self.get_messages(channel, limit=1)
-        return int(msgs[0]["id"]) if msgs else None
+        with self._lock:
+            try:
+                with self._connect() as conn:
+                    row = conn.execute(
+                        "SELECT MAX(CAST(message_id AS INTEGER)) AS mid FROM messages WHERE channel=?",
+                        (str(channel),),
+                    ).fetchone()
+                    return int(row["mid"]) if row and row["mid"] is not None else None
+            except Exception:
+                msgs = self.get_messages(channel, limit=1)
+                return int(msgs[0]["id"]) if msgs else None

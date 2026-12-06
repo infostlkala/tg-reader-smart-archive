@@ -21,25 +21,34 @@
           {% if m.date %}🕒 {{ m.date[:16].replace('T',' ') }}{% endif %}
           {% if m.views %} 👁 {{ m.views }}{% endif %}
           {% if m.has_media %} 🖼 {{ m.has_media }}{% endif %}
-          {% if m.link %} · <a href="{{ m.link }}" target="_blank">مشاهده در تلگرام ↗</a>{% endif %}
+          {% if m.product_folder %} · 📦 {{ m.product_folder }}{% endif %}
+          {% if m.link %} · <a href="{{ m.link }}" target="_blank" rel="noopener">مشاهده در تلگرام ↗</a>{% endif %}
         </div>
         <h3 style="margin:6px 0 8px;font-size:16px">{{ m.title or m.text or 'بدون عنوان' }}</h3>
-        {% if m.media_path %}
-          {% set media_url = url_for('media_file', filename=m.media_path) %}
-          {% if m.has_media == 'photo' or m.media_mime and m.media_mime.startswith('image/') %}
-            <a href="{{ media_url }}" target="_blank"><img src="{{ media_url }}" alt="{{ m.title or m.media_name or 'تصویر' }}" loading="lazy" style="display:block;max-width:100%;max-height:420px;border-radius:10px;margin:8px 0"></a>
+        {% if m.media_url or m.media_path %}
+          {% set media_src = m.media_url if m.media_url else url_for('media_file', filename=m.media_path) %}
+          {% set dl_src = media_src if m.media_url else (media_src + '?download=1') %}
+          {% if m.has_media == 'photo' or (m.media_mime and m.media_mime.startswith('image/')) %}
+            <a href="{{ media_src }}" target="_blank" rel="noopener"><img src="{{ media_src }}" alt="{{ m.title or m.media_name or 'تصویر' }}" loading="lazy" style="display:block;max-width:100%;max-height:420px;border-radius:10px;margin:8px 0"></a>
+          {% elif m.has_media == 'video' or (m.media_mime and m.media_mime.startswith('video/')) %}
+            <video src="{{ media_src }}" controls preload="none" style="display:block;max-width:100%;max-height:420px;border-radius:10px;margin:8px 0;background:#000"></video>
           {% endif %}
           <div class="filebox">
-            <span>📎 {{ m.media_name or m.media_path.split('/')[-1] }}</span>
-            <a class="btn green" href="{{ media_url }}?download=1">⬇ دانلود فایل</a>
+            <span>📎 {{ m.media_name or (m.media_path.split('/')[-1] if m.media_path else 'فایل') }}</span>
+            <a class="btn green" href="{{ dl_src }}" {% if m.media_url %}download target="_blank" rel="noopener"{% endif %}>⬇ دانلود فایل</a>
           </div>
         {% elif m.has_media %}
-          <div class="muted">رسانه شناسایی شد؛ هنوز فایل محلی ذخیره نشده است.</div>
+          <div class="muted">رسانه شناسایی شد؛ هنوز فایل ذخیره/منتشر نشده است.</div>
         {% endif %}
         {% if m.description or m.text %}
           <div style="white-space:pre-wrap;overflow-wrap:anywhere">{{ m.description or m.text }}</div>
         {% endif %}
-        {% if m.category %}<div class="tags"><span class="badge">{{ m.category }}</span>{% for tag in m.tags or [] %}<span class="badge">{{ tag }}</span>{% endfor %}</div>{% endif %}
+        {% if m.category or m.tags %}
+          <div class="tags">
+            {% if m.category %}<span class="badge">{{ m.category }}</span>{% endif %}
+            {% for tag in m.tags or [] %}<span class="badge">{{ tag }}</span>{% endfor %}
+          </div>
+        {% endif %}
       </div>
     {% endfor %}
   </div>

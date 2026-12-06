@@ -35,6 +35,11 @@ app = Flask(__name__)
 app.secret_key = SECRET_KEY
 store = Store(DATA_DIR)
 
+# ---------- متغیرهای هوش مصنوعی (پیش‌فرض از محیط، قابل بازنویسی از پنل) ----------
+AI_API_BASE_URL = (os.environ.get("AI_API_BASE_URL") or "").strip().rstrip("/")
+AI_API_KEY = (os.environ.get("AI_API_KEY") or "").strip()
+AI_MODEL = (os.environ.get("AI_MODEL") or "").strip()
+
 
 def ai_cfg() -> dict:
     """تنظیمات هوش مصنوعی: اول از store (پنل)، بعد از متغیر محیطی.
@@ -70,23 +75,31 @@ def apply_network_settings():
             mode, proxy = "proxy", env_proxy
     tg_client.configure_relay(mode=mode, proxy=proxy, base_url=base_url)
     force_v4 = bool(s.get("force_ipv4"))
-    if force_v4 and not getattr(socket, "_tg_force_v4_applied", False):
-        def _v4_only(*args, **kwargs):
-            return [r for r in _orig_getaddrinfo(*args, **kwargs)
-                    if r[0] == socket.AF_INET]
-        socket.getaddrinfo = _v4_only
-        socket._tg_force_v4_applied = True
-    print(f"[net] relay_mode={s.get('relay_mode', 'none')} force_ipv4={force_v4}",
-          flush=True)
+    if force_v4:
+        if not getattr(socket, "_tg_force_v4_applied", False):
+            def _v4_only(*args, **kwargs):
+                return [r for r in _orig_getaddrinfo(*args, **kwargs)
+                        if r[0] == socket.AF_INET]
+            socket.getaddrinfo = _v4_only
+            socket._tg_force_v4_applied = True
+    elif getattr(socket, "_tg_force_v4_applied", False):
+        socket.getaddrinfo = _orig_getaddrinfo
+        socket._tg_force_v4_applied = False
+    print(f"[net] relay_mode={mode} force_ipv4={force_v4}", flush=True)
 
 
 apply_network_settings()
 
 
 # ---------- پردازش هوشمند آرشیو ----------
-AI_API_BASE_URL = (os.environ.get("AI_API_BASE_URL") or "").strip().rstrip("/")
-AI_API_KEY = (os.environ.get("AI_API_KEY") or "").strip()
-AI_MODEL = (os.environ.get("AI_MODEL") or "").strip()
+def _is_generic_media_filename(filename: str) -> bool:
+    low = (filename or "").strip().lower()
+    if not low:
+        return True
+    stem, _ext = os.path.splitext(low)
+    if stem.isdigit():
+        return True
+    return stem.startswith(("media-", "animation-", "photo_", "video_", "img_", "doc_"))
 
 
 def enrich_message(msg: dict, channel: str) -> dict:
@@ -105,6 +118,11 @@ def enrich_message(msg: dict, channel: str) -> dict:
     if not (cfg["base_url"] and cfg["api_key"] and cfg["model"]):
         msg["ai_status"] = "fallback"
         return msg
+    # برای عکس/ویدئوهای بدون متن و با نام فایل عمومی (مثل 46518.jpg یا media-0.mp4)
+    # فراخوانی AI متنی بی‌فایده است؛ متادیتا در مرحله گروه‌بندی محصول یا بینایی پر می‌شود.
+    if not text_body and msg.get("has_media") in ("photo", "video") and _is_generic_media_filename(filename):
+        msg["ai_status"] = "fallback"
+        return msg
     try:
         prompt = (
             "برای آرشیو فایل‌های یک کانال تلگرام، از اطلاعات زیر متادیتا بساز. "
@@ -119,22 +137,25 @@ def enrich_message(msg: dict, channel: str) -> dict:
         response = requests.post(
             cfg["base_url"] + "/chat/completions",
             headers={"Authorization": "Bearer " + cfg["api_key"],
-                     "Content-Type": "application/json"},
+                     "Content-Type": "application/json",
+                     "User-Agent": products.AI_USER_AGENT},
             json={"model": cfg["model"], "temperature": 0.2,
                   "messages": [{"role": "system", "content": "Return only valid JSON."},
                                {"role": "user", "content": prompt}]},
             timeout=35)
         response.raise_for_status()
         content = response.json()["choices"][0]["message"]["content"]
-        content = content.strip()
-        if content.startswith("```"):  # حذف محصورکننده مارک‌داون از پاسخ مدل
-            content = content.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-        data = json.loads(content)
-        if data.get("title"): msg["title"] = str(data["title"])[:200]
-        if data.get("description"): msg["description"] = str(data["description"])[:1500]
-        if data.get("category"): msg["category"] = str(data["category"])[:80]
-        if isinstance(data.get("tags"), list): msg["tags"] = [str(x)[:50] for x in data["tags"][:12]]
+        data = products.extract_json(content)
+        if data.get("title"):
+            msg["title"] = str(data["title"])[:200]
+        if data.get("description"):
+            msg["description"] = str(data["description"])[:1500]
+        if data.get("category"):
+            msg["category"] = str(data["category"])[:80]
+        if isinstance(data.get("tags"), list):
+            msg["tags"] = [str(x)[:50] for x in data["tags"][:12]]
         msg["ai_status"] = "generated"
+        msg.pop("ai_error", None)
     except Exception as e:
         # دریافت پیام باید حتی در صورت اختلال سرویس AI ادامه پیدا کند.
         msg["ai_status"] = "fallback"
@@ -164,15 +185,14 @@ MEDIA_TMP_ROOT = os.environ.get("MEDIA_TMP_ROOT", "/tmp/tg-media")
 
 
 def _auto_group_new(channel: str, new_msgs: list) -> int:
-    """بعد از دریافت پیام‌های جدید: اگر پست فایل‌دار جدید رسیده و عکس‌های
-    پیش از آن هم تازه‌اند، همان لحظه گروه‌بندی محصول انجام می‌شود.
-    خروجی: تعداد محصول ساخته‌شده (۰ = کاری انجام نشد یا AI آماده نبود)."""
-    if not new_msgs or not ai_ready():
+    """بعد از دریافت پیام‌های جدید: اگر پست فایل‌دار جدید رسیده،
+    گروه‌بندی محصولات جدید (حتی بدون AI، با قاعده zip-boundary) انجام می‌شود."""
+    if not new_msgs or not publisher.publish_enabled():
         return 0
     if not any(products.is_file_post(m) for m in new_msgs):
         return 0  # پست فایل‌دار جدیدی نیست؛ الگوی محصول تکمیل نشده
     try:
-        grouped, _, _ = _group_products_job(channel)
+        grouped, _, _ = _group_products_job(channel, only_ungrouped=True)
         if grouped:
             print(f"[group] @{channel}: auto-grouped {grouped} product(s)", flush=True)
         return grouped
@@ -182,7 +202,8 @@ def _auto_group_new(channel: str, new_msgs: list) -> int:
 
 
 def do_fetch(channel: str, full_history: bool = False,
-             offset_id: int = 0, fetch_limit: int | None = None) -> dict:
+             offset_id: int = 0, fetch_limit: int | None = None,
+             auto_group: bool = True) -> dict:
     """یک بار دریافت پیام‌های جدید یک کانال و ذخیره (افزایشی، بر اساس min_id).
     full_history=True → از اول کانال (min_id=0) دریافت می‌شود.
     اگر انتشار (endpoint/FTP) تنظیم شده باشد، هر پیام به cPanel منتشر می‌شود و
@@ -215,7 +236,7 @@ def do_fetch(channel: str, full_history: bool = False,
             msgs = [enrich_message(m, channel) for m in res["messages"]]
             store.upsert_messages(channel, msgs)
             published, ftp_errors = 0, 0
-            if do_publish:
+            if do_publish and msgs:
                 for m in msgs:
                     try:
                         pr = publisher.publish_message(m, pub_cfg, media_root=media_root, channel=channel)
@@ -223,31 +244,35 @@ def do_fetch(channel: str, full_history: bool = False,
                             published += 1
                         if str(pr.get("ftp", "")).startswith("error"):
                             ftp_errors += 1
-                        store.upsert_messages(channel, [m])  # مسیر/URL نهایی رسانه ذخیره شود
                     except Exception as pe:
                         print(f"[publish] @{channel}#{m.get('id')}: {pe}", flush=True)
+                store.upsert_messages(channel, msgs)  # مسیر/URL نهایی رسانه به‌صورت دسته‌ای ذخیره شود
+            grouped_cnt = _auto_group_new(channel, msgs) if auto_group else 0
             return {"ok": True, "new": len(msgs), "title": res.get("title", ""),
                     "downloaded": sum(1 for m in msgs if m.get("media_path")),
                     "published": published, "ftp_errors": ftp_errors,
-                    "grouped": _auto_group_new(channel, msgs)}
+                    "grouped": grouped_cnt}
         else:  # web
             msgs = scraper.fetch_new(channel,
                                      max_pages=s.get("web_max_pages", 5),
-                                     min_id=store.latest_id(channel) or 0)
+                                     min_id=0 if full_history else (store.latest_id(channel) or 0))
             msgs = [enrich_message(m, channel) for m in msgs]
             store.upsert_messages(channel, msgs)
             published = 0
-            if do_publish:
+            if do_publish and msgs:
                 for m in msgs:
                     try:
                         if publisher.publish_message(m, pub_cfg, media_root=media_root, channel=channel).get("ok"):
                             published += 1
-                        store.upsert_messages(channel, [m])
                     except Exception as pe:
                         print(f"[publish] @{channel}#{m.get('id')}: {pe}", flush=True)
+                store.upsert_messages(channel, msgs)
             return {"ok": True, "new": len(msgs), "downloaded": 0, "published": published}
     except Exception as e:
         return {"ok": False, "new": 0, "error": str(e)}
+
+
+_worker_lock_fh = None
 
 
 def _worker_loop():
@@ -264,16 +289,16 @@ def _worker_loop():
 
 def _start_worker():
     # اگر چند instance اجرا شود، با قفل فایل فقط یکی حلقه را اجرا می‌کند.
-    # fcntl روی لینوکس هست؛ روی ویندوز (اجرای محلی) از O_EXCL استفاده می‌کنیم.
+    # فایل‌هندل در متغیر سطح ماژول نگه داشته می‌شود تا توسط GC بسته نشود!
+    global _worker_lock_fh
     lock_path = os.path.join(DATA_DIR, "worker.lock")
     try:
         if fcntl is not None:
             fh = open(lock_path, "w")
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _worker_lock_fh = fh
         else:
             if os.path.exists(lock_path):
-                # قفل قدیمی از اجرای قبلی؛ اگر پروسه‌ای زنده آن را نگه داشته باشد
-                # ساخت دوباره شکست می‌خورد.
                 try:
                     os.remove(lock_path)
                 except OSError:
@@ -549,6 +574,11 @@ def admin_logout():
     return redirect(url_for("index"))
 
 
+def _default_channel() -> str:
+    channels = store.get_settings().get("channels", [])
+    return channels[0] if channels else "morozprintm"
+
+
 # ---------- صفحه ادمین ----------
 @app.route("/admin")
 def admin():
@@ -556,7 +586,9 @@ def admin():
     if r:
         return r
     s = store.get_settings()
-    counts = {ch: store.count(ch) for ch in s.get("channels", [])}
+    channels = s.get("channels", [])
+    counts = {ch: store.count(ch) for ch in channels}
+    product_counts = {ch: store.product_count(ch) for ch in channels}
     result = None
     raw = request.args.get("result", "")
     if raw.startswith("fetch_ok="):
@@ -566,8 +598,14 @@ def admin():
             result = {"ok": True}
     elif raw.startswith("fetch_err="):
         result = {"ok": False, "error": raw[10:]}
+    ai_eff = ai_cfg()
     return render_template("admin.html", settings=s, counts=counts,
-                           api_id_env=API_ID_ENV or s.get("api_id", ""), api_hash_env=API_HASH_ENV or s.get("api_hash", ""), api_hash_set=bool(API_HASH_ENV or s.get("api_hash", "")),
+                           product_counts=product_counts,
+                           api_id_env=API_ID_ENV or s.get("api_id", ""),
+                           api_hash_set=bool(API_HASH_ENV or s.get("api_hash", "")),
+                           ai_effective=ai_eff,
+                           ai_key_set=bool(ai_eff.get("api_key")),
+                           publish_on=publisher.publish_enabled(),
                            result=result, has_session=bool(s.get("tg_session") or TG_SESSION_ENV),
                            relay=tg_client.relay_settings())
 
@@ -632,15 +670,15 @@ def admin_fetch():
 
 @app.route("/admin/republish", methods=["POST"])
 def admin_republish():
-    """انتشار مجدد پیام‌های ذخیره‌شده (مثلاً وقتی endpoint بعد از دریافت ست شده).
-    رسانه‌ای که محلی نیست فقط متادیتایش می‌رود؛ فایل‌های از قبل منتشرشده
-    در سمت receiver تکراری نمی‌شوند (upsert با کلید channel+id)."""
+    """انتشار مجدد پیام‌های ذخیره‌شده به receiver.php به‌صورت دسته‌ای (شامل product_folder).
+    limit=0 یا بزرگ → همگام‌سازی کل آرشیو. اگر AI فعال باشد پیام‌های fallback هم غنی می‌شوند."""
     r = require_admin()
     if r:
         return r
     global _job_state
-    channel = request.form.get("channel", "").strip().lstrip("@")
-    limit = min(int(request.form.get("limit", 100) or 100), 1000)
+    channel = (request.form.get("channel") or _default_channel()).strip().lstrip("@")
+    raw_limit = int(request.form.get("limit", 500) or 0)
+    limit = 10**9 if raw_limit <= 0 else min(raw_limit, 5000)
     with _job_lock:
         if _job_state.get("running"):
             return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ کمی صبر کنید."))
@@ -658,30 +696,84 @@ def admin_republish():
             return
         msgs = store.get_messages(channel, limit)
         ok, fail, ai_ok = 0, 0, 0
+        ai_auth_broken = False
+        has_ai = ai_ready()
+        updated = []
+        payloads = []
         for m in msgs:
+            # اصلاح URLهای دارای فاصله یا حروف غیرانگلیسی پیش از ارسال
+            if m.get("media_path") and pub_cfg.get("media_base_url"):
+                enc_url = publisher.encode_media_url(pub_cfg["media_base_url"], m["media_path"])
+                if m.get("media_url") != enc_url:
+                    m["media_url"] = enc_url
+                    updated.append(m)
+            # backfill هوشمند با تنظیمات AI فعلی (پنل یا متغیر محیطی)
+            if has_ai and not ai_auth_broken and m.get("ai_status") == "fallback":
+                m = enrich_message(m, channel)
+                if m.get("ai_status") == "generated":
+                    ai_ok += 1
+                    updated.append(m)
+                elif "401" in str(m.get("ai_error", "")) or "403" in str(m.get("ai_error", "")):
+                    ai_auth_broken = True
+                    print(f"[republish] AI auth error — skipping further AI calls: {m.get('ai_error')}", flush=True)
+            payloads.append(publisher.build_payload(m, channel=channel))
+        if updated:
+            store.upsert_messages(channel, updated)
+        # ارسال دسته‌ای در بسته‌های ۳۰تایی (با fallback خودکار به ارسال تکی در publisher)
+        for i in range(0, len(payloads), 30):
+            chunk = payloads[i:i + 30]
             try:
-                # backfill هوشمند: اگر پیام متادیتای پایه دارد و AI تنظیم است،
-                # اول عنوان/دسته/تگ فارسی تولید و در store به‌روزرسانی می‌شود
-                if m.get("ai_status") == "fallback" and (AI_API_BASE_URL and AI_API_KEY and AI_MODEL):
-                    m = enrich_message(m, channel)
-                    if m.get("ai_status") == "generated":
-                        ai_ok += 1
-                        store.upsert_messages(channel, [m])
-                if publisher.publish_message(m, pub_cfg, media_root="", channel=channel).get("ok"):
-                    ok += 1
-                else:
-                    fail += 1
+                res = publisher.post_metadata_batch(chunk, pub_cfg, chunk_size=30)
+                ok += int(res.get("stored") or len(chunk))
             except Exception as pe:
-                fail += 1
-                print(f"[republish] @{channel}#{m.get('id')}: {pe}", flush=True)
+                fail += len(chunk)
+                print(f"[republish] @{channel} chunk {i}: {pe}", flush=True)
         with _job_lock:
             _job_state = {"running": False, "channel": channel, "started": 0,
-                          "result": {"ok": True, "new": len(msgs), "published": ok,
+                          "result": {"ok": fail == 0 or ok > 0, "new": len(msgs), "published": ok,
                                      "ftp_errors": fail, "ai_generated": ai_ok}}
 
     threading.Thread(target=job, daemon=True).start()
-    flash(f"انتشار مجدد {limit} پیام @{channel} شروع شد؛ نتیجه را از «وضعیت کار» ببینید.")
+    flash(f"انتشار مجدد {'کل' if raw_limit <= 0 else raw_limit} پیام @{channel} شروع شد؛ نتیجه را از «وضعیت کار» ببینید.")
     return redirect(url_for("admin"))
+
+
+@app.route("/admin/recent-activity")
+def admin_recent_activity():
+    """خلاصه آخرین پیام‌ها، وضعیت هوش مصنوعی و خطاهای اخیر برای نمایش در داشبورد ادمین."""
+    r = require_admin()
+    if r:
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    channels = store.get_settings().get("channels", [])
+    items = []
+    ai_generated = 0
+    ai_fallback = 0
+    last_ai_error = ""
+    for ch in channels:
+        msgs = store.get_messages(ch, 50)
+        for m in msgs:
+            if m.get("ai_status") == "generated":
+                ai_generated += 1
+            else:
+                ai_fallback += 1
+                if not last_ai_error and m.get("ai_error"):
+                    last_ai_error = str(m["ai_error"])[:140]
+        for m in msgs[:8]:
+            items.append({
+                "channel": ch,
+                "id": m.get("id"),
+                "date": (m.get("date") or "")[:16].replace("T", " "),
+                "title": (m.get("title") or m.get("media_name") or m.get("text") or "بدون عنوان")[:60],
+                "has_media": m.get("has_media"),
+                "product_folder": m.get("product_folder"),
+                "ai_status": m.get("ai_status") or "-",
+                "has_url": bool(m.get("media_url")),
+            })
+    return jsonify({
+        "ok": True,
+        "items": items[:12],
+        "recent_ai": {"generated": ai_generated, "fallback": ai_fallback, "last_error": last_ai_error},
+    })
 
 
 @app.route("/admin/job-status")
@@ -723,25 +815,24 @@ def admin_storage_debug():
 
 @app.route("/admin/media-selftest")
 def admin_media_selftest():
-    """تست دسترسی‌پذیری رسانه‌ها: تا ۲۰ URL تصادفی از store با HTTP HEAD/GET
-    چک می‌شود (از داخل Railway — نماینده کاربر اینترنتی)."""
+    """تست دسترسی‌پذیری رسانه‌ها: تا ۲۰ URL تصادفی از store با HTTP HEAD/GET چک می‌شود."""
     r = require_admin()
     if r:
         return jsonify({"ok": False, "error": "unauthorized"}), 401
     import random
-    import requests as _rq
-    msgs = [m for m in store.get_messages("morozprintm", 10**9) if m.get("media_url")]
+    channel = (request.args.get("channel") or _default_channel()).strip().lstrip("@")
+    msgs = [m for m in store.get_messages(channel, 10**9) if m.get("media_url")]
     sample = random.sample(msgs, min(20, len(msgs)))
     results = []
     ok = 0
+    hdrs = {"User-Agent": publisher.BROWSER_UA, "Accept": "*/*",
+            "Referer": (publisher.publish_config().get("media_base_url") or "https://stlkala.com/")}
     for m in sample:
         url = m["media_url"]
         try:
-            rr = _rq.get(url, timeout=25, stream=True,
-                         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                                                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                                                "Chrome/124.0 Safari/537.36",
-                                  "Accept": "*/*"})
+            rr = requests.head(url, timeout=15, headers=hdrs, allow_redirects=True)
+            if rr.status_code == 405:
+                rr = requests.get(url, timeout=20, stream=True, headers=hdrs)
             status = rr.status_code
             rr.close()
         except Exception as e:
@@ -750,7 +841,7 @@ def admin_media_selftest():
         ok += 1 if good else 0
         results.append({"id": m["id"], "folder": m.get("product_folder"),
                         "status": status, "url": url[:110]})
-    return jsonify({"total_media": len(msgs), "sampled": len(sample),
+    return jsonify({"channel": channel, "total_media": len(msgs), "sampled": len(sample),
                     "ok": ok, "fail": len(sample) - ok, "results": results})
 
 
@@ -783,18 +874,27 @@ def admin_ai_test():
         return jsonify({"ok": False, "error": "unauthorized"}), 401
     c = ai_cfg()
     if not (c["base_url"] and c["api_key"] and c["model"]):
-        return jsonify({"ok": False, "error": "تنظیمات AI ناقص است"})
+        return jsonify({"ok": False, "error": "تنظیمات AI ناقص است (آدرس پایه، کلید یا مدل خالی است)"})
     try:
         resp = requests.post(
             c["base_url"] + "/chat/completions",
             headers={"Authorization": "Bearer " + c["api_key"],
-                     "Content-Type": "application/json"},
+                     "Content-Type": "application/json",
+                     "User-Agent": products.AI_USER_AGENT},
             json={"model": c["model"], "temperature": 0,
                   "messages": [{"role": "user", "content": "Return JSON: {\"ok\": true}"}]},
             timeout=30)
-        resp.raise_for_status()
+        if not resp.ok:
+            detail = ""
+            try:
+                err_j = resp.json()
+                detail = (err_j.get("error", {}).get("message")
+                          if isinstance(err_j.get("error"), dict) else str(err_j))[:200]
+            except Exception:
+                detail = resp.text[:200]
+            return jsonify({"ok": False, "error": f"HTTP {resp.status_code}: {detail}"})
         content = resp.json()["choices"][0]["message"]["content"]
-        return jsonify({"ok": True, "model": c["model"], "response": str(content)[:100]})
+        return jsonify({"ok": True, "model": c["model"], "response": str(content)[:120]})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)[:200]})
 
@@ -807,7 +907,7 @@ def admin_harvest():
     if r:
         return r
     global _job_state
-    channel = request.form.get("channel", "").strip().lstrip("@")
+    channel = (request.form.get("channel") or _default_channel()).strip().lstrip("@")
     target = min(int(request.form.get("target", HARVEST_TARGET) or HARVEST_TARGET), 300)
     with _job_lock:
         if _job_state.get("running"):
@@ -818,38 +918,30 @@ def admin_harvest():
     def job():
         global _job_state
         s = store.get_settings()
-        pub_cfg = publisher.publish_config()
         try:
             api_id = int(API_ID_ENV or s.get("api_id", "") or 0)
             api_hash = API_HASH_ENV or s.get("api_hash", "")
             sess = TG_SESSION_ENV or s.get("tg_session", "")
             if not (api_id and api_hash and sess):
                 raise RuntimeError("سشن تلگرام ست نشده است.")
-            total_products = sum(
-                1 for m in store.get_messages(channel, 10**9)
-                if m.get("product_folder") and products.is_file_post(m))
+            total_products = store.product_count(channel)
             # برداشت از قدیمی‌ترین پیامِ موجود در store به سمت قدیمی‌تر
-            all_msgs = store.get_messages(channel, 10**9)
-            offset = min((int(m["id"]) for m in all_msgs), default=0)
+            offset = store.oldest_id(channel) or 0
             rounds = 0
             while total_products < target and rounds < 40:
                 rounds += 1
                 print(f"[harvest] round {rounds}: products={total_products}/{target} "
                       f"offset={offset}", flush=True)
-                prev_msgs = store.get_messages(channel, 10**9)
-                prev_ids = {int(m["id"]) for m in prev_msgs}
-                res = do_fetch(channel, offset_id=offset, fetch_limit=60)
+                prev_count = store.count(channel)
+                res = do_fetch(channel, offset_id=offset, fetch_limit=60, auto_group=False)
                 if not res.get("ok"):
                     raise RuntimeError(res.get("error", "fetch خطا"))
-                # گروه‌بندی خوشه‌های جدید
-                grouped, _, _ = _group_products_job(channel)
-                total_products = sum(
-                    1 for m in store.get_messages(channel, 10**9)
-                    if m.get("product_folder") and products.is_file_post(m))
-                msgs_now = store.get_messages(channel, 10**9)
-                new_oldest = min((int(m["id"]) for m in msgs_now), default=0)
-                new_ids = {int(m["id"]) for m in msgs_now}
-                if new_ids == prev_ids or new_oldest >= offset and offset != 0:
+                # گروه‌بندی فقط خوشه‌های جدید/بی‌گروه (بدون پردازش مجدد همه محصولات قبلی)
+                _group_products_job(channel, only_ungrouped=True)
+                total_products = store.product_count(channel)
+                new_count = store.count(channel)
+                new_oldest = store.oldest_id(channel) or 0
+                if new_count == prev_count or (offset != 0 and new_oldest >= offset):
                     # هیچ پیام قدیمی‌تری نیامد = به ابتدای کانال رسیدیم
                     print(f"[harvest] reached channel start at round {rounds}",
                           flush=True)
@@ -871,19 +963,23 @@ def admin_harvest():
 
 @app.route("/admin/sync-media-paths", methods=["POST"])
 def admin_sync_media_paths():
-    """همگام‌سازی یک‌جا: برای هر پیام دارای product_folder، اگر media_url
-    به پوشه محصول (AI) اشاره نمی‌کند، مسیر درست را در store بنویس.
-    فایل باید از قبل در پوشه AI موجود باشد (بعد از grouping اجرا شود)."""
+    """همگام‌سازی یک‌جا: اصلاح مسیر/URL پیام‌های دارای product_folder در store
+    و ارسال دسته‌ای متادیتای به‌روزشده به receiver.php روی سایت تا MySQL هم کاملاً همگام شود."""
     r = require_admin()
     if r:
         return jsonify({"ok": False, "error": "unauthorized"}), 401
     pub_cfg = publisher.publish_config()
-    base = pub_cfg["ftp_remote_dir"] or ""
-    if base:
-        base = base.rstrip("/") + "/"
-    channel = request.json.get("channel", "morozprintm") if request.is_json else "morozprintm"
-    fixed, skipped_no_url, missing_file = 0, 0, 0
+    if request.is_json:
+        channel = (request.json.get("channel") or _default_channel()).strip().lstrip("@")
+        push_all = bool(request.json.get("push_all", True))
+    else:
+        channel = (request.form.get("channel") or _default_channel()).strip().lstrip("@")
+        push_all = request.form.get("push_all", "1") != "0"
+
+    fixed, skipped_no_url, pushed, push_errors = 0, 0, 0, 0
     msgs = store.get_messages(channel, 10**9)
+    updated_msgs = []
+    to_push = []
     for m in msgs:
         folder = m.get("product_folder")
         url = m.get("media_url") or ""
@@ -891,30 +987,45 @@ def admin_sync_media_paths():
             if m.get("has_media"):
                 skipped_no_url += 1
             continue
-        # مسیر درست = شامل پوشه محصول؛ اگر پوشه دیگری (album/post/...) در URL است، اصلاح کن
-        if f"/{channel}/{folder}/" in url:
-            continue  # از قبل درست
-        fname = os.path.basename(url.split("?")[0])
-        new_rel = f"{channel}/{folder}/{fname}"
-        new_url = (pub_cfg["media_base_url"] + "/" if pub_cfg["media_base_url"] else "") + new_rel
-        m["media_path"] = new_rel
-        m["media_url"] = new_url
-        store.upsert_messages(channel, [m])
-        fixed += 1
-    return jsonify({"ok": True, "fixed": fixed, "skipped_no_url": skipped_no_url,
-                    "total": len(msgs)})
+        fname = os.path.basename((m.get("media_path") or url.split("?")[0]))
+        expected_rel = f"{channel}/{folder}/{fname}"
+        expected_url = publisher.encode_media_url(pub_cfg["media_base_url"], expected_rel) \
+            if pub_cfg.get("media_base_url") else expected_rel
+        if m.get("media_path") != expected_rel or url != expected_url:
+            m["media_path"] = expected_rel
+            m["media_url"] = expected_url
+            updated_msgs.append(m)
+            fixed += 1
+            to_push.append(publisher.build_payload(m, channel=channel))
+        elif push_all:
+            to_push.append(publisher.build_payload(m, channel=channel))
+    if updated_msgs:
+        store.upsert_messages(channel, updated_msgs)
+    if publisher.publish_enabled(pub_cfg) and to_push:
+        for i in range(0, len(to_push), 30):
+            chunk = to_push[i:i + 30]
+            try:
+                res = publisher.post_metadata_batch(chunk, pub_cfg, chunk_size=30)
+                pushed += int(res.get("stored") or len(chunk))
+            except Exception as pe:
+                push_errors += len(chunk)
+                print(f"[sync-media] chunk {i}: {pe}", flush=True)
+    return jsonify({"ok": push_errors == 0 or pushed > 0, "channel": channel,
+                    "fixed": fixed, "pushed": pushed, "push_errors": push_errors,
+                    "skipped_no_url": skipped_no_url, "total": len(msgs)})
 
 
 @app.route("/admin/repair-media", methods=["POST"])
 def admin_repair_media():
-    """بازیابی رسانه‌های گم‌شده از تلگرام: پیام‌هایی که media_path ثبت شده ولی
-    فایلشان روی دیسک نیست (مثلاً از دیپلوی قبل با DATA_DIR خراب باقی مانده‌اند)
-    دوباره از تلگرام دانلود و با ساختار per-post به هاست منتشر می‌شوند."""
+    """بازیابی رسانه‌های واقعاً گم‌شده از تلگرام:
+    - در حالت انتشار: پیام‌هایی که media_url ندارند یا فایلشان روی هاست 404 است.
+    - در حالت محلی: پیام‌هایی که فایلشان روی دیسک نیست.
+    فایل دوباره دانلود و با حفظ product_folder در مقصد درست منتشر می‌شود."""
     r = require_admin()
     if r:
         return r
     global _job_state
-    channel = request.form.get("channel", "").strip().lstrip("@")
+    channel = (request.form.get("channel") or _default_channel()).strip().lstrip("@")
     limit = min(int(request.form.get("limit", 100) or 100), 500)
     with _job_lock:
         if _job_state.get("running"):
@@ -926,19 +1037,33 @@ def admin_repair_media():
         global _job_state
         s = store.get_settings()
         pub_cfg = publisher.publish_config()
-        if not (publisher.publish_enabled(pub_cfg) and pub_cfg["ftp_host"]):
+        do_pub = publisher.publish_enabled(pub_cfg) and bool(pub_cfg["ftp_host"])
+        if not do_pub:
             with _job_lock:
                 _job_state = {"running": False, "channel": channel, "started": 0,
                               "result": {"ok": False, "error": "FTP/endpoint ست نشده است."}}
             return
-        # پیام‌هایی که رسانه اعلام شده ولی فایل محلی ندارد
         need = []
+        hdrs = {"User-Agent": publisher.BROWSER_UA, "Accept": "*/*",
+                "Referer": pub_cfg.get("media_base_url") or "https://stlkala.com/"}
         for m in store.get_messages(channel, 10**9):
-            mp = m.get("media_path") or ""
-            if mp and not os.path.isfile(os.path.join(DATA_DIR, "media", mp.replace("/", os.sep))) \
-                    and not os.path.isfile(os.path.join(MEDIA_TMP_ROOT, mp.replace("/", os.sep))):
+            if len(need) >= limit:
+                break
+            if not m.get("has_media") or m.get("media_skipped"):
+                continue
+            url = m.get("media_url") or ""
+            if not url:
                 need.append(m)
-        need = need[:limit]
+                continue
+            # بررسی سبک HEAD روی هاست — فقط اگر واقعاً 404/گم‌شده بود بازیابی شود
+            try:
+                hr = requests.head(url, timeout=10, headers=hdrs, allow_redirects=True)
+                missing = hr.status_code == 404
+                hr.close()
+            except Exception:
+                missing = False
+            if missing:
+                need.append(m)
         if not need:
             with _job_lock:
                 _job_state = {"running": False, "channel": channel, "started": 0,
@@ -953,49 +1078,49 @@ def admin_repair_media():
                               "result": {"ok": False, "error": "سشن تلگرام ست نشده است."}}
             return
         import tempfile
+        import shutil
         tmp_root = tempfile.mkdtemp(prefix="tg-repair-")
         ids = [int(m["id"]) for m in need]
-        print(f"[repair] @{channel}: re-fetching {len(ids)} messages: {ids[:10]}...", flush=True)
+        print(f"[repair] @{channel}: re-fetching {len(ids)} missing media messages", flush=True)
         res = tg_client.fetch_messages(api_id, api_hash, sess, channel,
                                        limit=0, min_id=0, media_root=tmp_root,
                                        only_ids=ids)
         recovered, failed = 0, 0
-        if res.get("ok"):
-            print(f"[repair] @{channel}: fetched {len(res['messages'])} messages, "
-                  f"with media: {sum(1 for m in res['messages'] if m.get('media_path'))}", flush=True)
-            old_by_id = {str(m["id"]): m for m in need}
-            for fresh in res["messages"]:
-                old = old_by_id.get(str(fresh["id"]))
-                if not old or not fresh.get("media_path"):
-                    continue
-                print(f"[repair] @{channel}#{fresh['id']}: media={fresh['media_path']} — publishing", flush=True)
-                # متادیتای غنی قدیمی را حفظ کن؛ رسانه را جایگزین کن
-                old.update({k: fresh[k] for k in ("media_name", "media_path",
-                                                  "media_mime") if fresh.get(k)})
-                try:
-                    if publisher.publish_message(old, pub_cfg,
-                                                 media_root=tmp_root,
-                                                 channel=channel).get("ok"):
-                        store.upsert_messages(channel, [old])
-                        recovered += 1
-                    else:
+        updated = []
+        try:
+            if res.get("ok"):
+                old_by_id = {str(m["id"]): m for m in need}
+                for fresh in res["messages"]:
+                    old = old_by_id.get(str(fresh["id"]))
+                    if not old or not fresh.get("media_path"):
+                        continue
+                    old.update({k: fresh[k] for k in ("media_name", "media_path",
+                                                      "media_mime") if fresh.get(k)})
+                    try:
+                        if publisher.publish_message(old, pub_cfg,
+                                                     media_root=tmp_root,
+                                                     channel=channel).get("ok"):
+                            updated.append(old)
+                            recovered += 1
+                        else:
+                            failed += 1
+                    except Exception as pe:
                         failed += 1
-                except Exception as pe:
-                    failed += 1
-                    print(f"[repair] @{channel}#{old.get('id')}: {pe}", flush=True)
-            # پاک‌سازی تمپ باقی‌مانده
-            import shutil
+                        print(f"[repair] @{channel}#{old.get('id')}: {pe}", flush=True)
+                if updated:
+                    store.upsert_messages(channel, updated)
+            else:
+                failed = len(need)
+                print(f"[repair] @{channel}: fetch error {res.get('error')}", flush=True)
+        finally:
             shutil.rmtree(tmp_root, ignore_errors=True)
-        else:
-            failed = len(need)
-            print(f"[repair] @{channel}: fetch error {res.get('error')}", flush=True)
         with _job_lock:
             _job_state = {"running": False, "channel": channel, "started": 0,
                           "result": {"ok": True, "recovered": recovered,
                                      "failed": failed}}
 
     threading.Thread(target=job, daemon=True).start()
-    flash(f"بازیابی رسانه‌های @{channel} شروع شد؛ نتیجه را از «وضعیت کار» ببینید.")
+    flash(f"بازیابی رسانه‌های گم‌شده @{channel} شروع شد؛ نتیجه را از «وضعیت کار» ببینید.")
     return redirect(url_for("admin"))
 
 
@@ -1008,20 +1133,21 @@ def admin_group_products():
     if r:
         return r
     global _job_state
-    channel = request.form.get("channel", "").strip().lstrip("@")
+    channel = (request.form.get("channel") or _default_channel()).strip().lstrip("@")
+    only_ungrouped = request.form.get("only_ungrouped") == "1"
     with _job_lock:
         if _job_state.get("running"):
             return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ کمی صبر کنید."))
-            _job_state = {"running": True, "channel": channel + " (group-products)",
+        _job_state = {"running": True, "channel": channel + " (group-products)",
                       "result": None, "started": time.time()}
 
     def job():
         global _job_state
         try:
-            groups_done, skipped, failed = _group_products_job(channel)
+            groups_done, skipped, failed = _group_products_job(channel, only_ungrouped=only_ungrouped)
             with _job_lock:
                 _job_state = {"running": False, "channel": channel, "started": 0,
-                              "result": {"ok": True, "grouped": groups_done,
+                              "result": {"ok": failed == 0 or groups_done > 0, "grouped": groups_done,
                                          "skipped": skipped, "failed": failed}}
         except Exception as e:
             with _job_lock:
@@ -1033,188 +1159,188 @@ def admin_group_products():
     return redirect(url_for("admin"))
 
 
-def _group_products_job(channel: str) -> tuple:
+def _group_products_job(channel: str, only_ungrouped: bool = False) -> tuple:
     # گروه‌بندی zip-محور (قاعده کاربر): از هر zip تا zip قبلی = یک محصول
     pub_cfg = publisher.publish_config()
     if not publisher.publish_enabled(pub_cfg):
         raise RuntimeError("PUBLISH_ENDPOINT_URL/PUBLISH_SECRET ست نشده است.")
     _ai = ai_cfg()
-    ai_ready = bool(_ai["base_url"] and _ai["api_key"] and _ai["model"])
+    ai_ok = bool(_ai["base_url"] and _ai["api_key"] and _ai["model"])
+    ai_auth_broken = False
     msgs = store.get_messages(channel, 10**9)
     media_msgs = [m for m in msgs if m.get("has_media") and m.get("media_url")]
     zgroups = products.zip_boundary_groups(media_msgs)
     print(f"[group] @{channel}: {len(zgroups)} zip-boundary group(s), "
-          f"ai={'ready' if ai_ready else 'OFF'} (model={_ai['model']})", flush=True)
-    grouped_done = no_media = failed = 0
+          f"only_ungrouped={only_ungrouped}, ai={'ready' if ai_ok else 'OFF'} (model={_ai['model']})",
+          flush=True)
+    grouped_done = skipped = failed = 0
     seen_folders = {}
     for zg in zgroups:
         try:
             members = [m for m in zg["members"] if m.get("media_url")]
             if not members:
-                no_media += 1
+                skipped += 1
                 continue
+            existing_folders = [m.get("product_folder") for m in members if m.get("product_folder")]
+            already_grouped = (
+                len(existing_folders) == len(members)
+                and len(set(existing_folders)) == 1
+                and all(f"/{channel}/{existing_folders[0]}/" in (m.get("media_url") or "") for m in members)
+            )
+            if already_grouped:
+                f0 = existing_folders[0]
+                seen_folders[f0] = seen_folders.get(f0, 0) + 1
+                if only_ungrouped:
+                    skipped += 1
+                    continue
+
             z = zg.get("zip")
             zip_name = (z.get("media_name") or "") if z else ""
             cap = next((m for m in members if (m.get("text") or "").strip()), None)
-            if zip_name:
-                fallback_slug = products._slug(
-                    os.path.splitext(zip_name)[0],
-                    products.slug_from_caption(
-                        (cap.get("text") or "") if cap else "",
-                        f"product-{members[0]['id']}"))
+            if already_grouped:
+                folder = existing_folders[0]
             else:
-                fallback_slug = products.slug_from_caption(
-                    (cap.get("text") or "") if cap else "",
-                    f"product-{members[0]['id']}")
-            folder = fallback_slug
+                if zip_name:
+                    fallback_slug = products._slug(
+                        os.path.splitext(zip_name)[0],
+                        products.slug_from_caption(
+                            (cap.get("text") or "") if cap else "",
+                            f"product-{members[0]['id']}"))
+                else:
+                    fallback_slug = products.slug_from_caption(
+                        (cap.get("text") or "") if cap else "",
+                        f"product-{members[0]['id']}")
+                folder = fallback_slug
+
             meta = None
-            if ai_ready and cap is not None:
+            need_ai_meta = any(m.get("ai_status") != "generated" for m in members)
+            if ai_ok and not ai_auth_broken and need_ai_meta and (cap is not None or zip_name):
                 try:
                     meta = products._call_ai(
-                        "Caption of a 3D-printing product post (Russian/Persian). "
+                        "Caption/filename of a 3D-printing product post (Russian/Persian). "
                         "Return ONLY valid JSON: {\"folder_name\": \"english-slug\", "
-                        "\"title\": \"Persian title\", \"description\": \"Persian desc\", "
-                        "\"tags\": [\"Persian tags\"]}. Caption: "
-                        + json.dumps({"caption": (cap.get("text") or "")[:500],
+                        "\"title\": \"عنوان فارسی کوتاه و دقیق\", "
+                        "\"description\": \"توضیح فارسی ۱-۲ جمله‌ای\", "
+                        "\"category\": \"مدل سه‌بعدی\", "
+                        "\"tags\": [\"تگ فارسی\"]}. Input: "
+                        + json.dumps({"caption": (cap.get("text") or "")[:500] if cap else "",
                                       "filename": zip_name or None},
                                      ensure_ascii=False),
-                        _ai["base_url"], _ai["api_key"], _ai["model"],
-                        ["gpt-5.4-mini", "claude-haiku-5-5"])
-                    folder = products._slug(str(meta.get("folder_name") or ""),
-                                            fallback_slug)
-                    print(f"[group] zip#{z['id'] if z else '-'}: AI -> '{folder}'",
-                          flush=True)
+                        _ai["base_url"], _ai["api_key"], _ai["model"])
+                    if not already_grouped:
+                        folder = products._slug(str(meta.get("folder_name") or ""), folder)
+                    print(f"[group] zip#{z['id'] if z else '-'}: AI -> '{folder}'", flush=True)
                 except Exception as ai_err:
-                    print(f"[group] zip#{z['id'] if z else '-'}: AI err "
-                          f"({str(ai_err)[:60]}) -> file slug: '{folder}'", flush=True)
-            if folder in seen_folders:
-                seen_folders[folder] += 1
-                folder = f"{folder}-{seen_folders[folder]}"
-            else:
-                seen_folders[folder] = 1
+                    err_s = str(ai_err)
+                    if "401" in err_s or "403" in err_s:
+                        ai_auth_broken = True
+                        print(f"[group] AI auth error ({err_s[:80]}) — disabling AI for remaining groups", flush=True)
+                    else:
+                        print(f"[group] zip#{z['id'] if z else '-'}: AI err ({err_s[:80]}) -> '{folder}'", flush=True)
+
+            if not already_grouped:
+                if folder in seen_folders:
+                    seen_folders[folder] += 1
+                    folder = f"{folder}-{seen_folders[folder]}"
+                else:
+                    seen_folders[folder] = 1
+
             moved = _move_media_to_product(channel, folder, members, pub_cfg)
+
             # تحلیل بینایی: عکس کاور محصول → عنوان/توضیح/تگ فارسی از خود تصویر
-            # VISION_ENABLED=0 → خاموش (حالت سریع برای backfill)
-            if ai_ready and _ai["vision"]:
+            if ai_ok and not ai_auth_broken and _ai["vision"] and need_ai_meta and not meta:
                 cover = next((m for m in members
                               if m.get("has_media") == "photo" and m.get("media_url")),
                              None)
                 if cover:
                     try:
-                        import requests as _rq
-                        img_r = _rq.get(cover["media_url"], timeout=30,
-                                        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                                                                 "AppleWebKit/537.36 (KHTML, like Gecko) "
-                                                                 "Chrome/124.0 Safari/537.36",
-                                                 "Accept": "*/*",
-                                                 "Referer": "https://stlkala.com/"})
+                        img_r = requests.get(
+                            cover["media_url"], timeout=30,
+                            headers={"User-Agent": publisher.BROWSER_UA,
+                                     "Accept": "*/*",
+                                     "Referer": pub_cfg.get("media_base_url") or "https://stlkala.com/"})
                         img_r.raise_for_status()
+                        ctype = (img_r.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
                         vis = products.ai_vision_describe(
-                            img_r.content, "image/jpeg",
+                            img_r.content, ctype,
                             _ai["base_url"], _ai["api_key"], _ai["model"])
-                        # فقط اعضای بدون متن، متادیتای بینایی می‌گیرند
-                        for m in members:
-                            if m is not cap and not (m.get("text") or "").strip():
-                                if vis.get("title"):
-                                    m["title"] = vis["title"]
-                                if vis.get("description"):
-                                    m["description"] = vis["description"]
-                                if vis.get("tags"):
-                                    m["tags"] = vis["tags"]
+                        meta = vis
                         print(f"[group] محصول '{folder}': vision OK — "
                               f"{str(vis.get('title'))[:50]}", flush=True)
                     except Exception as ve:
+                        if "401" in str(ve) or "403" in str(ve):
+                            ai_auth_broken = True
                         print(f"[group] vision '{folder}': {str(ve)[:100]}", flush=True)
+
             payloads = []
             for m in members:
                 m["product_folder"] = folder
-                if meta and m is not cap and not (m.get("text") or "").strip():
-                    if meta.get("title") and (not m.get("title") or m.get("ai_status") == "fallback"):
-                        m["title"] = meta["title"]
-                    if meta.get("description") and not m.get("description"):
-                        m["description"] = meta["description"]
-                    if meta.get("tags"):
-                        m["tags"] = meta["tags"]
-                # product_folder + مسیرهای نهایی باید در store هم ثبت شوند
-                store.upsert_messages(channel, [m])
-                payloads.append({k: m.get(k) for k in (
-                    "id", "channel", "date", "title", "description", "category",
-                    "tags", "text", "views", "forwards", "has_media",
-                    "media_group", "media_name", "media_path", "media_url",
-                    "media_mime", "link", "ai_status", "product_folder") } | {
-                    "id": str(m.get("id")), "channel": channel})
-            # یک درخواست batch برای کل گروه — بسیار سریع‌تر از POST تک‌تک
+                if meta:
+                    if meta.get("title") and (m.get("ai_status") != "generated" or not m.get("title")):
+                        m["title"] = str(meta["title"])[:200]
+                    if meta.get("description") and (m.get("ai_status") != "generated" or not m.get("description")):
+                        m["description"] = str(meta["description"])[:1500]
+                    if meta.get("category") and m.get("ai_status") != "generated":
+                        m["category"] = str(meta["category"])[:80]
+                    if isinstance(meta.get("tags"), list) and meta["tags"]:
+                        m["tags"] = [str(x)[:50] for x in meta["tags"][:12]]
+                    m["ai_status"] = "generated"
+                    m.pop("ai_error", None)
+                payloads.append(publisher.build_payload(m, channel=channel))
+
+            # ذخیره یک‌جا در store
+            store.upsert_messages(channel, members)
+
+            # ارسال دسته‌ای متادیتا (با pycurl/curl/requests و fallback تکی)
             try:
-                publisher.post_metadata_batch(payloads, pub_cfg)
+                publisher.post_metadata_batch(payloads, pub_cfg, chunk_size=30)
+                grouped_done += 1
+                print(f"[group] product '{folder}': {moved}/{len(members)} media synced", flush=True)
             except Exception as pe:
-                print(f"[group] batch metadata '{folder}': {str(pe)[:120]}", flush=True)
-            grouped_done += 1
-            print(f"[group] product '{folder}': {moved} media", flush=True)
+                failed += 1
+                print(f"[group] batch metadata FAILED '{folder}': {str(pe)[:160]}", flush=True)
         except Exception as ge:
             failed += 1
             print(f"[group] group error: {str(ge)[:150]}", flush=True)
-    return grouped_done, no_media, failed
+    return grouped_done, skipped, failed
 
 
 def _move_media_to_product(channel: str, folder: str, members: list,
                            pub_cfg: dict) -> int:
-    # انتقال رسانه‌های گروه به پوشه محصول روی هاست + به‌روزرسانی store
-    base = pub_cfg["ftp_remote_dir"] or ""
-    if base:
-        base = base.rstrip("/") + "/"
-    moved = 0
+    """انتقال رسانه‌های گروه به پوشه محصول روی هاست با یک اتصال FTP واحد (اول rename آنی)."""
+    moves = []
+    member_by_new = {}
+    already_ok = 0
     for m in members:
-        old_rel = m.get("media_path") or ""
+        old_rel = (m.get("media_path") or "").lstrip("/")
         old_url = m.get("media_url") or ""
         if not old_rel or not old_url:
             continue
         new_rel = f"{channel}/{folder}/{os.path.basename(old_rel)}"
         if old_rel == new_rel:
-            moved += 1
+            # اطمینان از percent-encoding صحیح در URL
+            if pub_cfg.get("media_base_url"):
+                m["media_url"] = publisher.encode_media_url(pub_cfg["media_base_url"], new_rel)
+            already_ok += 1
             continue
-        old_ftp = base + old_rel
-        new_ftp = base + new_rel
-        try:
-            import ftplib
-            ftp = publisher._ftp_connect(pub_cfg)
-            try:
-                ftp.size(new_ftp)
-                in_new = True
-            except Exception:
-                in_new = False
-            if in_new:
-                try:
-                    ftp.delete(old_ftp)
-                except Exception:
-                    pass
-            else:
-                import tempfile as _tf
-                fd, tmp = _tf.mkstemp()
-                os.close(fd)
-                with open(tmp, "wb") as f:
-                    ftp.retrbinary("RETR " + old_ftp, f.write, blocksize=1024 * 256)
-                publisher.ftp_upload(tmp, base + f"{channel}/{folder}",
-                                     os.path.basename(old_rel), pub_cfg)
-                os.remove(tmp)
-                try:
-                    ftp.delete(old_ftp)
-                except Exception:
-                    pass
-            try:
-                ftp.quit()
-            except Exception:
-                ftp.close()
+        moves.append((old_rel, new_rel))
+        member_by_new.setdefault(new_rel, []).append(m)
+
+    if not moves:
+        return already_ok
+
+    res = publisher.ftp_move_files(moves, pub_cfg)
+    for err_src, err_msg in res["errors"]:
+        print(f"[group] move {err_src}: {err_msg}", flush=True)
+
+    moved_now = 0
+    for new_rel in res["ok"]:
+        for m in member_by_new.get(new_rel, []):
             m["media_path"] = new_rel
-            m["media_url"] = pub_cfg["media_base_url"] + "/" + new_rel
-            store.upsert_messages(channel, [m])
-            moved += 1
-        except Exception as me:
-            print(f"[group] move {old_rel}: {str(me)[:120]}", flush=True)
-            try:
-                ftp.quit()
-            except Exception:
-                pass
-    return moved
+            if pub_cfg.get("media_base_url"):
+                m["media_url"] = publisher.encode_media_url(pub_cfg["media_base_url"], new_rel)
+            moved_now += 1
+    return already_ok + moved_now
 
 
 @app.route("/admin/migrate-media", methods=["POST"])
@@ -1300,13 +1426,14 @@ def tg_send_code():
     if r:
         return r
     try:
-        api_id = int(request.form.get("api_id", "") or 0)
-        api_hash = request.form.get("api_hash", "").strip()
+        saved = store.get_settings()
+        api_id = int(request.form.get("api_id", "") or API_ID_ENV or saved.get("api_id", "") or 0)
+        api_hash = (request.form.get("api_hash", "").strip()
+                    or API_HASH_ENV or saved.get("api_hash", ""))
         phone = request.form.get("phone", "").strip()
         if not (api_id and api_hash and phone):
             raise ValueError("همه فیلدها را پر کنید.")
         # Keep API credentials in the persistent settings file, not only in process memory.
-        saved = store.get_settings()
         saved["api_id"] = str(api_id)
         saved["api_hash"] = api_hash
         store.save_settings(saved)

@@ -12,12 +12,25 @@
 اگر PUBLISH_ENDPOINT_URL و PUBLISH_SECRET ست نباشند، انتشار غیرفعال است و
 رفتار مثل قبل (ذخیره محلی) باقی می‌ماند.
 """
-import os
 import ftplib
+import io
 import json
+import os
 import shutil
 import subprocess
 import tempfile
+import time
+from urllib.parse import quote
+
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+
+PAYLOAD_KEYS = (
+    "id", "channel", "date", "title", "description", "category", "tags",
+    "text", "views", "forwards", "has_media", "media_group",
+    "media_name", "media_path", "media_url", "media_mime", "link",
+    "ai_status", "product_folder",
+)
 
 
 def publish_config() -> dict:
@@ -40,14 +53,45 @@ def publish_enabled(cfg: dict | None = None) -> bool:
     return bool(cfg["endpoint_url"] and cfg["secret"])
 
 
+def encode_media_url(base_url: str, rel_path: str) -> str:
+    """ساخت URL امن با percent-encoding روی بخش‌های مسیر (فاصله و حروف غیرانگلیسی)."""
+    clean_rel = str(rel_path or "").lstrip("/")
+    encoded_rel = quote(clean_rel, safe="/-_.~")
+    base = (base_url or "").rstrip("/")
+    return f"{base}/{encoded_rel}" if base else encoded_rel
+
+
+def build_payload(msg: dict, channel: str = "") -> dict:
+    payload = {k: msg.get(k) for k in PAYLOAD_KEYS}
+    payload["id"] = str(payload.get("id"))
+    payload["channel"] = channel or msg.get("channel") or payload.get("channel") or "unknown"
+    return payload
+
+
 def _ftp_connect(cfg: dict):
     cls = ftplib.FTP_TLS if cfg["ftp_secure"] else ftplib.FTP
     ftp = cls()
     ftp.connect(cfg["ftp_host"], cfg["ftp_port"], timeout=60)
     ftp.login(cfg["ftp_user"], cfg["ftp_pass"])
     if cfg["ftp_secure"]:
-        ftp.prot_p()  # کانال داده هم رمزشود
+        ftp.prot_p()  # کانال داده هم رمز شود
+    try:
+        ftp.voidcmd("TYPE I")
+    except Exception:
+        pass
     return ftp
+
+
+def _ftp_close(ftp):
+    if ftp is None:
+        return
+    try:
+        ftp.quit()
+    except Exception:
+        try:
+            ftp.close()
+        except Exception:
+            pass
 
 
 def _ftp_ensure_dir(ftp, remote_dir: str):
@@ -59,119 +103,126 @@ def _ftp_ensure_dir(ftp, remote_dir: str):
         try:
             ftp.mkd(cur)
         except ftplib.error_perm as e:
-            if "550" not in str(e):  # 550 = از قبل وجود دارد
+            err = str(e)
+            if "550" not in err and "521" not in err:  # 550/521 = از قبل وجود دارد
                 raise
+
+
+def _ftp_upload_with_conn(ftp, local_path: str, remote_dir: str, remote_name: str) -> str:
+    _ftp_ensure_dir(ftp, remote_dir)
+    target_dir = "/" + remote_dir.lstrip("/")
+    ftp.cwd(target_dir)
+    try:
+        existing = ftp.size(remote_name)
+    except ftplib.error_perm:
+        existing = None
+    if existing is not None and existing == os.path.getsize(local_path):
+        return remote_name
+    with open(local_path, "rb") as f:
+        ftp.storbinary("STOR " + remote_name, f, blocksize=1024 * 256)
+    return remote_name
 
 
 def ftp_upload(local_path: str, remote_dir: str, remote_name: str, cfg: dict) -> str:
     """آپلود یک فایل؛ اگر از قبل همان نام/حجم باشد رد می‌شود. خروجی: نام فایل."""
     ftp = _ftp_connect(cfg)
     try:
-        _ftp_ensure_dir(ftp, remote_dir)
-        ftp.cwd(remote_dir)
-        try:
-            existing = ftp.size(remote_name)
-        except ftplib.error_perm:
-            existing = None
-        if existing is not None and existing == os.path.getsize(local_path):
-            return remote_name
-        with open(local_path, "rb") as f:
-            ftp.storbinary("STOR " + remote_name, f, blocksize=1024 * 256)
-        return remote_name
+        return _ftp_upload_with_conn(ftp, local_path, remote_dir, remote_name)
     finally:
-        try:
-            ftp.quit()
-        except Exception:
-            try:
-                ftp.close()
-            except Exception:
-                pass
+        _ftp_close(ftp)
 
 
-def post_metadata(payload: dict, cfg: dict) -> dict:
-    """POST متادیتا به receiver.php روی cPanel.
-
-    فایروال برخی هاست‌های ایرانی ClientHello کتابخانه ssl پایتون (OpenSSL)
-    را تشخیص می‌دهد و Connection را reset می‌کند؛ ولی curl (Schannel/GnuTLS)
-    رد می‌شود. پس اول با curl subprocess می‌فرستیم و در نبود curl به requests
-    برمی‌گردیم."""
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    curl = shutil.which("curl")
-    if curl:
-        fd, tmp_path = tempfile.mkstemp(suffix=".json")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(body)
-            cmd = [curl, "-sk", "-m", "30", "-X", "POST", cfg["endpoint_url"],
-                   "-H", "X-Auth-Secret: " + cfg["secret"],
-                   "-H", "Content-Type: application/json; charset=utf-8",
-                   "--data-binary", "@" + tmp_path,
-                   "-w", "\n%{http_code}"]
-            pr = subprocess.run(cmd, capture_output=True, timeout=40)
-            out = pr.stdout.decode("utf-8", "replace")
-            if not out.strip():
-                raise RuntimeError("curl پاسخ خالی داد" +
-                                   (": " + pr.stderr.decode("utf-8", "replace")[:200]
-                                    if pr.stderr else ""))
-            body_txt, _, http_code = out.strip().rpartition("\n")
-            if http_code.strip() not in ("200", "201", "204"):
-                raise RuntimeError(f"endpoint HTTP {http_code.strip()}: {body_txt[:200]}")
-            try:
-                data = json.loads(body_txt)
-            except ValueError:
-                data = {}
-            if not data.get("ok"):
-                raise RuntimeError("endpoint پاسخ ناموفق: " + body_txt[:300])
-            return data
-        finally:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-    # لایه ۲: pycurl (انگشت‌نگاری libcurl — فایروال‌های ضد پایتون را رد می‌کند)
+def ftp_move_files(moves: list, cfg: dict) -> dict:
+    """انتقال دسته‌ای فایل‌ها روی هاست با یک اتصال FTP واحد.
+    moves: لیست تاپل‌های (old_rel, new_rel) نسبت به ftp_remote_dir.
+    ابتدا rename سمت سرور (فوری و بدون مصرف پهنای باند) امتحان می‌شود؛
+    اگر سرور اجازه نداد، دانلود+آپلود+حذف انجام می‌شود.
+    خروجی: {"ok": set(new_rel), "errors": [(old_rel, err_msg), ...]}"""
+    ok_rels = set()
+    errors = []
+    if not moves:
+        return {"ok": ok_rels, "errors": errors}
+    base = (cfg.get("ftp_remote_dir") or "").strip().strip("/")
+    prefix = "/" + base + "/" if base else "/"
+    ensured_dirs = set()
+    ftp = None
     try:
-        return _post_with_pycurl(cfg, body)
-    except ImportError:
-        pass  # نصب نیست؛ به requests می‌رویم
-    # لایه ۳ (fallback): requests — روی هاست‌هایی که فیلتر TLS ندارند
-    import requests
-    r = requests.post(
-        cfg["endpoint_url"],
-        data=body,
-        headers={"X-Auth-Secret": cfg["secret"],
-                 "Content-Type": "application/json; charset=utf-8"},
-        timeout=30,
-    )
-    r.raise_for_status()
-    data = r.json() if "json" in (r.headers.get("Content-Type") or "") else {}
-    if not data.get("ok"):
-        raise RuntimeError("endpoint پاسخ ناموفق: " + str(data)[:300])
-    return data
+        ftp = _ftp_connect(cfg)
+        for old_rel, new_rel in moves:
+            old_clean = old_rel.lstrip("/")
+            new_clean = new_rel.lstrip("/")
+            if old_clean == new_clean:
+                ok_rels.add(new_clean)
+                continue
+            old_ftp = prefix + old_clean
+            new_ftp = prefix + new_clean
+            target_dir = os.path.dirname(new_ftp).lstrip("/")
+            try:
+                if target_dir and target_dir not in ensured_dirs:
+                    _ftp_ensure_dir(ftp, target_dir)
+                    ensured_dirs.add(target_dir)
+                # اگر فایل مقصد از قبل موجود است، انتقال لازم نیست
+                in_new = False
+                try:
+                    sz = ftp.size(new_ftp)
+                    if sz is not None and sz > 0:
+                        in_new = True
+                except Exception:
+                    in_new = False
+                if in_new:
+                    try:
+                        ftp.delete(old_ftp)
+                    except Exception:
+                        pass
+                    ok_rels.add(new_clean)
+                    continue
+                # تلاش اول: rename آنی سمت سرور (RNFR/RNTO)
+                try:
+                    ftp.rename(old_ftp, new_ftp)
+                    ok_rels.add(new_clean)
+                    continue
+                except Exception:
+                    pass
+                # تلاش دوم: دانلود به تمپ، آپلود در مقصد و حذف مبدا
+                fd, tmp = tempfile.mkstemp(prefix="tg-mv-")
+                os.close(fd)
+                try:
+                    with open(tmp, "wb") as f:
+                        ftp.retrbinary("RETR " + old_ftp, f.write, blocksize=1024 * 256)
+                    _ftp_upload_with_conn(ftp, tmp, target_dir, os.path.basename(new_clean))
+                    try:
+                        ftp.delete(old_ftp)
+                    except Exception:
+                        pass
+                    ok_rels.add(new_clean)
+                finally:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+            except Exception as me:
+                errors.append((old_clean, str(me)[:150]))
+                # در صورت قطع اتصال FTP، برای فایل بعدی اتصال را تازه می‌کنیم
+                _ftp_close(ftp)
+                try:
+                    ftp = _ftp_connect(cfg)
+                    ensured_dirs.clear()
+                except Exception as reconn_err:
+                    errors.append(("reconnect", str(reconn_err)[:150]))
+                    ftp = None
+                    break
+    except Exception as conn_err:
+        errors.append(("connect", str(conn_err)[:150]))
+    finally:
+        _ftp_close(ftp)
+    return {"ok": ok_rels, "errors": errors}
 
 
-def _post_with_pycurl(cfg: dict, body: bytes) -> dict:
-    import pycurl
-    import io
-    buf = io.BytesIO()
-    c = pycurl.Curl()
-    c.setopt(c.URL, cfg["endpoint_url"])
-    c.setopt(c.POST, 1)
-    c.setopt(c.POSTFIELDS, body)
-    c.setopt(c.HTTPHEADER, ["X-Auth-Secret: " + cfg["secret"],
-                            "Content-Type: application/json; charset=utf-8"])
-    c.setopt(c.WRITEDATA, buf)
-    c.setopt(c.TIMEOUT, 30)
-    c.setopt(c.HTTP_VERSION, pycurl.CURL_HTTP_VERSION_1_1)
-    c.setopt(c.SSL_VERIFYPEER, 0)
-    c.setopt(c.SSL_VERIFYHOST, 0)
-    c.perform()
-    status = c.getinfo(c.RESPONSE_CODE)
-    c.close()
-    text = buf.getvalue().decode("utf-8", "replace")
+def _parse_endpoint_response(status: int, text: str) -> dict:
     if status not in (200, 201, 204):
-        raise RuntimeError(f"endpoint HTTP {status}: {text[:200]}")
+        raise RuntimeError(f"endpoint HTTP {status}: {text[:250]}")
     try:
-        data = json.loads(text)
+        data = json.loads(text) if text.strip() else {}
     except ValueError:
         data = {}
     if not data.get("ok"):
@@ -179,12 +230,151 @@ def _post_with_pycurl(cfg: dict, body: bytes) -> dict:
     return data
 
 
+def _post_with_curl(cfg: dict, body: bytes, timeout: int = 35) -> dict:
+    curl = shutil.which("curl")
+    if not curl:
+        raise FileNotFoundError("curl not found")
+    fd, tmp_path = tempfile.mkstemp(suffix=".json")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(body)
+        cmd = [
+            curl, "-sk", "--connect-timeout", "15", "-m", str(timeout),
+            "-X", "POST", cfg["endpoint_url"],
+            "-H", "X-Auth-Secret: " + cfg["secret"],
+            "-H", "Content-Type: application/json; charset=utf-8",
+            "-H", "User-Agent: " + BROWSER_UA,
+            "--data-binary", "@" + tmp_path,
+            "-w", "\n%{http_code}",
+        ]
+        pr = subprocess.run(cmd, capture_output=True, timeout=timeout + 15)
+        out = pr.stdout.decode("utf-8", "replace")
+        if not out.strip():
+            stderr = pr.stderr.decode("utf-8", "replace")[:200] if pr.stderr else ""
+            raise RuntimeError("curl پاسخ خالی داد" + (": " + stderr if stderr else ""))
+        body_txt, _, http_code = out.strip().rpartition("\n")
+        try:
+            status = int(http_code.strip())
+        except ValueError:
+            raise RuntimeError(f"کد وضعیت نامعتبر از curl: {http_code.strip()[:40]}")
+        return _parse_endpoint_response(status, body_txt)
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def _post_with_pycurl(cfg: dict, body: bytes, timeout: int = 35) -> dict:
+    import pycurl
+    buf = io.BytesIO()
+    c = pycurl.Curl()
+    try:
+        c.setopt(c.URL, cfg["endpoint_url"])
+        c.setopt(c.POST, 1)
+        c.setopt(c.POSTFIELDS, body)
+        c.setopt(c.HTTPHEADER, [
+            "X-Auth-Secret: " + cfg["secret"],
+            "Content-Type: application/json; charset=utf-8",
+            "User-Agent: " + BROWSER_UA,
+        ])
+        c.setopt(c.WRITEDATA, buf)
+        c.setopt(c.CONNECTTIMEOUT, 15)
+        c.setopt(c.TIMEOUT, timeout)
+        c.setopt(c.HTTP_VERSION, pycurl.CURL_HTTP_VERSION_1_1)
+        c.setopt(c.SSL_VERIFYPEER, 0)
+        c.setopt(c.SSL_VERIFYHOST, 0)
+        c.perform()
+        status = int(c.getinfo(c.RESPONSE_CODE))
+    finally:
+        c.close()
+    text = buf.getvalue().decode("utf-8", "replace")
+    return _parse_endpoint_response(status, text)
+
+
+def _post_with_requests(cfg: dict, body: bytes, timeout: int = 35) -> dict:
+    import requests
+    r = requests.post(
+        cfg["endpoint_url"],
+        data=body,
+        headers={
+            "X-Auth-Secret": cfg["secret"],
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": BROWSER_UA,
+        },
+        timeout=timeout,
+    )
+    return _parse_endpoint_response(r.status_code, r.text)
+
+
+def _post_json(cfg: dict, obj, timeout: int = 35, retries: int = 2) -> dict:
+    """ارسال امن JSON با ۳ لایه (curl → pycurl → requests) و تلاش مجدد در خطاهای موقت شبکه."""
+    body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    transports = []
+    if shutil.which("curl"):
+        transports.append(("curl", _post_with_curl))
+    try:
+        import pycurl  # noqa: F401
+        transports.append(("pycurl", _post_with_pycurl))
+    except ImportError:
+        pass
+    transports.append(("requests", _post_with_requests))
+
+    last_err = None
+    for attempt in range(max(1, retries)):
+        for _name, fn in transports:
+            try:
+                return fn(cfg, body, timeout=timeout)
+            except Exception as e:
+                last_err = e
+                # اگر سرور پاسخ HTTP 401/403 داد، تغییر کلاینت یا تلاش مجدد فایده‌ای ندارد
+                msg = str(e)
+                if "HTTP 401" in msg or "HTTP 403" in msg:
+                    raise
+        if attempt + 1 < retries:
+            time.sleep(1.5 * (attempt + 1))
+    raise last_err or RuntimeError("ارسال متادیتا ناموفق بود")
+
+
+def post_metadata(payload: dict, cfg: dict) -> dict:
+    """POST متادیتای یک پیام به receiver.php روی cPanel."""
+    return _post_json(cfg, payload, timeout=35, retries=2)
+
+
+def post_metadata_batch(payloads: list, cfg: dict, chunk_size: int = 30) -> dict:
+    """ارسال گروهی متادیتا در بسته‌های کوچک با fallback خودکار به ارسال تکی در صورت خطای بسته."""
+    if not payloads:
+        return {"ok": True, "stored": 0}
+    total_stored = 0
+    errors = []
+    for i in range(0, len(payloads), max(1, chunk_size)):
+        chunk = payloads[i:i + chunk_size]
+        try:
+            res = _post_json(cfg, chunk, timeout=60, retries=2)
+            total_stored += int(res.get("stored") or len(chunk))
+        except Exception as batch_err:
+            # اگر بسته رد شد (مثلاً محدودیت حجم/تایم‌اوت WAF)، تک‌تک امتحان می‌کنیم
+            if len(chunk) == 1:
+                errors.append(f"#{chunk[0].get('id')}: {str(batch_err)[:120]}")
+                continue
+            for item in chunk:
+                try:
+                    post_metadata(item, cfg)
+                    total_stored += 1
+                except Exception as item_err:
+                    errors.append(f"#{item.get('id')}: {str(item_err)[:120]}")
+    if errors:
+        raise RuntimeError(f"stored={total_stored}, failed={len(errors)}: " + "; ".join(errors[:3]))
+    return {"ok": True, "stored": total_stored}
+
+
 def media_subdir(msg: dict) -> str:
-    """پوشه مقصد رسانه روی هاست؛ ساختار مرتب per-post:
-    - آلبوم (چند رسانه در یک پست): <channel>/album-<grouped_id>/
-    - پیام تکی: <channel>/post-<id>/
-    کانال خودش در FTP_REMOTE_DIR پایه است."""
+    """پوشه مقصد رسانه روی هاست؛ اگر product_folder مشخص باشد همان استفاده می‌شود،
+    وگرنه ساختار مرتب per-post: <channel>/album-<grouped_id>/ یا <channel>/post-<id>/."""
     channel = str(msg.get("channel") or "media")
+    folder = (msg.get("product_folder") or "").strip().strip("/")
+    if folder:
+        return f"{channel}/{folder}"
     group = msg.get("media_group")
     if group:
         return f"{channel}/album-{group}"
@@ -195,7 +385,6 @@ def publish_message(msg: dict, cfg: dict | None = None, media_root: str = "",
                     channel: str = "") -> dict:
     """یک پیام را منتشر می‌کند: FTP رسانه (در صورت وجود) + POST متادیتا.
     پیام را درجا ویرایش می‌کند: media_path به مسیر روی هاست و media_url به آدرس عمومی تبدیل می‌شود.
-    channel: نام کانال (پیام‌های store این فیلد را ندارند).
     خروجی: {"ok": bool, "ftp": ..., "post": ...} — فقط برای لاگ."""
     cfg = cfg or publish_config()
     if channel:
@@ -211,7 +400,6 @@ def publish_message(msg: dict, cfg: dict | None = None, media_root: str = "",
         if cfg["ftp_host"] and cfg["ftp_user"]:
             try:
                 remote_name = os.path.basename(msg["media_path"])
-                # ساختار مرتب: هر پست/آلبوم در پوشه خودش؛ زیرِ ریشه FTP
                 subdir = media_subdir(msg)
                 base = cfg["ftp_remote_dir"]
                 ftp_upload(local_media, base + "/" + subdir if base else subdir,
@@ -219,7 +407,7 @@ def publish_message(msg: dict, cfg: dict | None = None, media_root: str = "",
                 rel = subdir + "/" + remote_name
                 msg["media_path"] = rel
                 if cfg["media_base_url"]:
-                    msg["media_url"] = cfg["media_base_url"] + "/" + rel
+                    msg["media_url"] = encode_media_url(cfg["media_base_url"], rel)
                 result["ftp"] = "ok"
             except Exception as e:
                 result["ftp"] = "error: " + str(e)[:200]
@@ -235,14 +423,7 @@ def publish_message(msg: dict, cfg: dict | None = None, media_root: str = "",
 
     # ۲) متادیتا به endpoint
     if publish_enabled(cfg):
-        payload = {k: msg.get(k) for k in (
-            "id", "channel", "date", "title", "description", "category", "tags",
-            "text", "views", "forwards", "has_media", "media_group",
-            "media_name", "media_path", "media_url", "media_mime", "link",
-            "ai_status")}
-        payload["id"] = str(payload.get("id"))
-        # پیام‌های ذخیره‌شده در store فیلد channel ندارند؛ از پارامتر پر می‌کنیم
-        payload["channel"] = msg.get("channel") or payload.get("channel") or "unknown"
+        payload = build_payload(msg, channel=channel)
         post_metadata(payload, cfg)
         result["post"] = "ok"
     else:
@@ -250,48 +431,3 @@ def publish_message(msg: dict, cfg: dict | None = None, media_root: str = "",
 
     result["ok"] = result["post"] == "ok"
     return result
-
-
-def post_metadata_batch(payloads: list, cfg: dict) -> dict:
-    """ارسال گروهی متادیتا (یک درخواست برای همه اعضای گروه) — بسیار سریع‌تر."""
-    body = json.dumps(payloads, ensure_ascii=False).encode("utf-8")
-    curl = shutil.which("curl")
-    if curl:
-        fd, tmp_path = tempfile.mkstemp(suffix=".json")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(body)
-            cmd = [curl, "-sk", "-m", "60", "-X", "POST", cfg["endpoint_url"],
-                   "-H", "X-Auth-Secret: " + cfg["secret"],
-                   "-H", "Content-Type: application/json; charset=utf-8",
-                   "--data-binary", "@" + tmp_path,
-                   "-w", chr(10) + "%{http_code}"]
-            pr = subprocess.run(cmd, capture_output=True, timeout=90)
-            out = pr.stdout.decode("utf-8", "replace")
-            if not out.strip():
-                raise RuntimeError("curl پاسخ خالی داد")
-            body_txt, _, http_code = out.strip().rpartition(chr(10))
-            if http_code.strip() not in ("200", "201", "204"):
-                raise RuntimeError(f"endpoint HTTP {http_code.strip()}: {body_txt[:200]}")
-            try:
-                data = json.loads(body_txt)
-            except ValueError:
-                data = {}
-            if not data.get("ok"):
-                raise RuntimeError("endpoint پاسخ ناموفق: " + body_txt[:300])
-            return data
-        finally:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-    import requests
-    r = requests.post(cfg["endpoint_url"], data=body,
-                      headers={"X-Auth-Secret": cfg["secret"],
-                               "Content-Type": "application/json; charset=utf-8"},
-                      timeout=60)
-    r.raise_for_status()
-    data = r.json() if "json" in (r.headers.get("Content-Type") or "") else {}
-    if not data.get("ok"):
-        raise RuntimeError("endpoint پاسخ ناموفق: " + str(data)[:300])
-    return data

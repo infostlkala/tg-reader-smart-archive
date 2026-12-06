@@ -227,16 +227,24 @@ async def _message_item(m, channel: str, media_root: str = "", client=None) -> d
                 if not original:
                     ext = ".jpg" if media == "photo" else ".mp4" if media == "video" else ".bin"
                     original = f"{m.id}{ext}"
-                original = os.path.basename(original).replace("\\", "_")
-                # ID پیام در نام ذخیره‌سازی، جلوی تداخل نام فایل‌های هم‌نام را می‌گیرد.
+                original = os.path.basename(original).replace("\\", "/").split("/")[-1]
+                # پاک‌سازی فاصله‌ها و کاراکترهای کنترلی تا در FTP و URL مشکل ایجاد نشود
                 stem, ext = os.path.splitext(original)
-                local_name = f"{m.id}_{stem[:100]}{ext[:16]}"
+                safe_stem = re.sub(r"[\s\x00-\x1f\x7f?#%&+]+", "_", stem).strip("._") or str(m.id)
+                safe_ext = re.sub(r"[^A-Za-z0-9.]", "", ext)[:16]
+                # ID پیام در نام ذخیره‌سازی، جلوی تداخل نام فایل‌های هم‌نام را می‌گیرد
+                if safe_stem == str(m.id) or safe_stem.startswith(f"{m.id}_"):
+                    local_name = f"{safe_stem[:100]}{safe_ext}"
+                else:
+                    local_name = f"{m.id}_{safe_stem[:100]}{safe_ext}"
                 target = os.path.join(folder, local_name)
-                if not os.path.exists(target):
+                if os.path.isfile(target):
+                    saved_path = target
+                else:
                     saved_path = await client.download_media(m, file=target)
-                    if saved_path and os.path.isfile(saved_path):
-                        item["media_name"] = original
-                        item["media_path"] = os.path.relpath(saved_path, media_root).replace(os.sep, "/")
+                if saved_path and os.path.isfile(saved_path):
+                    item["media_name"] = original
+                    item["media_path"] = os.path.relpath(saved_path, media_root).replace(os.sep, "/")
             except Exception as media_error:
                 item["media_error"] = str(media_error)[:300]
     return item

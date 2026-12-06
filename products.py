@@ -14,6 +14,7 @@
    بسته‌های تک‌محصولی مستقیم نام‌گذاری می‌شوند.
 """
 import json
+import os
 import re
 from datetime import datetime
 
@@ -21,6 +22,38 @@ FILE_EXTS = (".zip", ".rar", ".7z", ".stl", ".3mf", ".obj", ".step", ".stp",
              ".gcode", ".amf", ".ply")
 ZIP_MIMES = ("application/zip", "application/x-rar-compressed",
              "application/x-7z-compressed")
+AI_USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+
+
+def _default_fallback_models() -> list:
+    raw = (os.environ.get("AI_FALLBACK_MODELS") or "").strip()
+    if raw:
+        return [m.strip() for m in raw.split(",") if m.strip()]
+    return []
+
+
+def extract_json(content: str) -> dict:
+    """استخراج امن JSON از پاسخ مدل (حتی اگر در مارک‌داون یا متن اضافه باشد)."""
+    text = (content or "").strip()
+    if not text:
+        raise ValueError("پاسخ خالی از مدل هوش مصنوعی")
+    if text.startswith("```"):
+        text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            return data
+    except ValueError:
+        pass
+    # جستجوی اولین آبجکت JSON معتبر داخل متن
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        data = json.loads(text[start:end + 1])
+        if isinstance(data, dict):
+            return data
+    raise ValueError(f"خروجی JSON معتبر نیست: {text[:120]}")
 
 
 def is_file_post(m: dict) -> bool:
@@ -42,7 +75,10 @@ def _dt(m: dict):
 
 
 def _slug(text: str, fallback: str) -> str:
-    text = text.lower()
+    text = (text or "").lower()
+    # حذف پسوندهای تبلیغاتی و پسوند فایل چسبیده مثل zip-stlkala-com
+    text = re.sub(r"(?:[-_.\s]*stlkala[-.]?com)+$", "", text)
+    text = re.sub(r"(?:[-_.]*(?:zip|rar|7z|stl|3mf))+$", "", text)
     text = re.sub(r"[^a-z0-9]+", "-", text).strip("-")
     text = re.sub(r"-{2,}", "-", text)[:60].strip("-")
     return text or fallback
@@ -67,39 +103,43 @@ def ai_vision_describe(image_bytes: bytes, mime: str, base_url: str,
                        api_key: str, model: str,
                        fallback_models: list | None = None) -> dict:
     """تحلیل بینایی عکس محصول: عنوان/توضیح/تگ فارسی از خود تصویر.
-    b64 data-URL می‌فرستد؛ در خطا مدل بعدی را امتحان می‌کند."""
+    b64 data-URL می‌فرستد؛ در خطای مدل، مدل بعدی را امتحان می‌کند."""
     import requests
     import base64
     b64 = base64.b64encode(image_bytes).decode()
-    data_url = f"data:{mime};base64,{b64}"
-    models = [model] + [m for m in (fallback_models or
-                                    ["gpt-5.4-mini", "claude-haiku-5-5"]) if m != model]
+    data_url = f"data:{mime or 'image/jpeg'};base64,{b64}"
+    extras = fallback_models if fallback_models is not None else _default_fallback_models()
+    models = [m for m in ([model] + [x for x in extras if x != model]) if m]
+    if not models:
+        raise ValueError("مدل هوش مصنوعی تنظیم نشده است")
     last_err = None
     for mdl in models:
-        if not mdl:
-            continue
         try:
             r = requests.post(base_url.rstrip("/") + "/chat/completions",
                               headers={"Authorization": "Bearer " + api_key,
-                                       "Content-Type": "application/json"},
+                                       "Content-Type": "application/json",
+                                       "User-Agent": AI_USER_AGENT},
                               json={"model": mdl, "temperature": 0.2,
                                     "messages": [{"role": "user", "content": [
                                         {"type": "text", "text": VISION_PROMPT},
                                         {"type": "image_url",
                                          "image_url": {"url": data_url}}]}]},
                               timeout=120)
+            if r.status_code in (401, 403):
+                r.raise_for_status()
             r.raise_for_status()
-            content = r.json()["choices"][0]["message"]["content"].strip()
-            if content.startswith("```"):
-                content = content.split(chr(10), 1)[-1].rsplit(chr(96)*3, 1)[0].strip()
-            return json.loads(content)
+            content = r.json()["choices"][0]["message"]["content"]
+            return extract_json(content)
         except requests.HTTPError as e:
-            if "404" in str(e) or "400" in str(e):
+            last_err = e
+            status = getattr(e.response, "status_code", None)
+            if status in (401, 403):
+                raise
+            if status in (400, 404):
                 continue
+        except (requests.Timeout, requests.ConnectionError, ValueError, KeyError, IndexError) as e:
             last_err = e
-        except (requests.Timeout, requests.ConnectionError, ValueError) as e:
-            last_err = e
-    raise last_err
+    raise last_err or RuntimeError("تحلیل بینایی هوش مصنوعی ناموفق بود")
 
 
 def zip_boundary_groups(msgs: list) -> list:
@@ -159,33 +199,39 @@ MATCH_PROMPT = (
 
 
 def _call_ai(prompt: str, base_url: str, api_key: str, model: str,
-             fallback_models: list) -> dict:
+             fallback_models: list | None = None) -> dict:
     import requests
+    extras = fallback_models if fallback_models is not None else _default_fallback_models()
+    models = [m for m in ([model] + [x for x in extras if x != model]) if m]
+    if not models:
+        raise ValueError("مدل هوش مصنوعی تنظیم نشده است")
     last_err = None
-    for mdl in [model] + [m for m in fallback_models if m != model]:
-        if not mdl:
-            continue
+    for mdl in models:
         try:
             r = requests.post(base_url.rstrip("/") + "/chat/completions",
                               headers={"Authorization": "Bearer " + api_key,
-                                       "Content-Type": "application/json"},
+                                       "Content-Type": "application/json",
+                                       "User-Agent": AI_USER_AGENT},
                               json={"model": mdl, "temperature": 0.1,
                                     "messages": [{"role": "system",
                                                   "content": "Return only valid JSON."},
                                                  {"role": "user", "content": prompt}]},
                               timeout=90)
+            if r.status_code in (401, 403):
+                r.raise_for_status()
             r.raise_for_status()
-            content = r.json()["choices"][0]["message"]["content"].strip()
-            if content.startswith("```"):
-                content = content.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-            return json.loads(content)
+            content = r.json()["choices"][0]["message"]["content"]
+            return extract_json(content)
         except requests.HTTPError as e:
-            if "404" in str(e) or "400" in str(e):
+            last_err = e
+            status = getattr(e.response, "status_code", None)
+            if status in (401, 403):
+                raise
+            if status in (400, 404):
                 continue
+        except (requests.Timeout, requests.ConnectionError, ValueError, KeyError, IndexError) as e:
             last_err = e
-        except (requests.Timeout, requests.ConnectionError, ValueError) as e:
-            last_err = e
-    raise last_err
+    raise last_err or RuntimeError("فراخوانی هوش مصنوعی ناموفق بود")
 
 
 def split_batch_with_ai(batch: list, base_url: str, api_key: str, model: str,
@@ -203,8 +249,7 @@ def split_batch_with_ai(batch: list, base_url: str, api_key: str, model: str,
         payload.append(entry)
     prompt = MATCH_PROMPT.replace("{payload}", json.dumps(payload, ensure_ascii=False))
     try:
-        data = _call_ai(prompt, base_url, api_key, model,
-                        fallback_models or ["gpt-5.4-mini", "claude-haiku-5-5"])
+        data = _call_ai(prompt, base_url, api_key, model, fallback_models)
     except Exception as ai_err:
         # AI در دسترس نیست: هر فایل یک گروه با نام فایل + رسانه‌های بین فایل‌ها
         print(f"[ai-split] AI unavailable ({str(ai_err)[:60]}) → filename fallback",
@@ -295,8 +340,7 @@ def name_batch(batch: list, base_url: str, api_key: str, model: str,
                     + json.dumps({"caption": cap_text[:500],
                                   "filename": first_file.get("media_name") if first_file else None},
                                  ensure_ascii=False),
-                    base_url, api_key, model, fallback_models or
-                    ["gpt-5.4-mini", "claude-haiku-5-5"])
+                    base_url, api_key, model, fallback_models)
                 groups[0].update({
                     "folder_name": _slug(str(meta.get("folder_name") or ""), fallback),
                     "title": meta.get("title"),

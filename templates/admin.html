@@ -17,6 +17,7 @@
 .admin-root h2 { font-size: 18px; margin: 0 0 16px; color: #fff; }
 .admin-tabs {
   display: flex; gap: 6px; border-bottom: 1px solid #26324c; margin-bottom: 20px; padding-bottom: 0;
+  flex-wrap: wrap;
 }
 .admin-tabs button {
   background: transparent; border: none; color: #8fa0b8; padding: 10px 18px;
@@ -29,20 +30,20 @@
 /* Cards & Stats */
 .stat-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin-bottom:24px; }
 .stat { background:#171f2e; border:1px solid #26324c; border-radius:12px; padding:16px; }
-.stat .num { font-size:28px; font-weight:700; color:#4f8cff; line-height:1.2; }
+.stat .num { font-size:26px; font-weight:700; color:#4f8cff; line-height:1.2; }
 .stat .lbl { font-size:12px; color:#8fa0b8; margin-top:4px; }
 
 /* Tables */
-.admin-table { width:100%; border-collapse:collapse; font-size:14px; margin-top:8px; }
-.admin-table th { text-align:right; padding:10px 12px; color:#8fa0b8; font-size:12px; font-weight:600; border-bottom:1px solid #26324c; }
-.admin-table td { padding:12px; border-bottom:1px solid #1c2537; }
-.admin-table tr:hover td { background:#171f2e; }
+.admin-table { width:100%; border-collapse:collapse; font-size:13px; margin-top:8px; }
+.admin-table th { text-align:right; padding:8px 10px; color:#8fa0b8; font-size:12px; font-weight:600; border-bottom:1px solid #26324c; }
+.admin-table td { padding:9px 10px; border-bottom:1px solid #1c2537; color:#d7e0ee; }
+.admin-table tr:hover td { background:#1c2537; }
 
 /* Buttons */
 .abtn { display:inline-flex; align-items:center; gap:6px; padding:8px 14px; border-radius:8px;
         border:none; cursor:pointer; font-family:inherit; font-size:13px; font-weight:600;
         text-decoration:none; transition:filter .15s; }
-.abtn:hover { filter:brightness(1.2); }
+.abtn:hover { filter:brightness(1.15); }
 .abtn-primary { background:linear-gradient(90deg,#4f8cff,#7b5cff); color:#fff; }
 .abtn-success { background:#16a34a; color:#fff; }
 .abtn-secondary { background:#22304d; color:#a9c0e8; }
@@ -68,7 +69,7 @@
 .form-row { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; }
 .checkbox-row { display:flex; align-items:center; gap:8px; margin:12px 0; }
 .checkbox-row input[type=checkbox] { width:18px; height:18px; accent-color:#4f8cff; }
-.checkbox-row span { font-size:14px; color:#c9d6ea; }
+.checkbox-row label { margin:0; cursor:pointer; font-weight:400; font-size:14px; color:#c9d6ea; }
 
 /* Status badges */
 .status-badge { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600; }
@@ -80,7 +81,7 @@
 .channel-card { background:#171f2e; border:1px solid #26324c; border-radius:12px; padding:16px; margin-bottom:12px; }
 .channel-header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
 .channel-name { font-size:16px; font-weight:700; color:#fff; }
-.channel-stats { display:flex; gap:16px; font-size:13px; color:#8fa0b8; }
+.channel-stats { display:flex; gap:16px; font-size:13px; color:#8fa0b8; margin-top:4px; }
 .channel-actions { display:flex; gap:6px; flex-wrap:wrap; }
 
 /* Flash messages inside admin */
@@ -90,16 +91,18 @@
 .admin-flash.info { background:#172554; border:1px solid #1e40af; color:#93c5fd; }
 
 /* Loading spinner */
-.spinner { display:inline-block; width:16px; height:16px; border:2px solid rgba(255,255,255,.3);
-           border-top-color:#fff; border-radius:50%; animation:spin .6s linear infinite; }
+.spinner { display:inline-block; width:14px; height:14px; border:2px solid rgba(255,255,255,.3);
+           border-top-color:#fff; border-radius:50%; animation:spin .6s linear infinite; vertical-align:middle; }
 @keyframes spin { to { transform:rotate(360deg); } }
 
 /* Session status */
 .session-status { display:flex; align-items:center; gap:10px; padding:12px 16px; background:#171f2e;
-                  border:1px solid #26324c; border-radius:10px; margin-bottom:16px; font-size:14px; }
-.session-dot { width:10px; height:10px; border-radius:50%; }
+                  border:1px solid #26324c; border-radius:10px; margin-bottom:16px; font-size:14px; flex-wrap:wrap; }
+.session-dot { width:10px; height:10px; border-radius:50%; flex-shrink:0; }
 .session-dot.on { background:#22c55e; box-shadow:0 0 8px rgba(34,197,94,.5); }
 .session-dot.off { background:#ef4444; box-shadow:0 0 8px rgba(239,68,68,.5); }
+.diag-box { margin-top:12px; font-size:13px; }
+.diag-row { padding:6px 10px; border-radius:6px; margin-bottom:4px; background:#0f1420; border:1px solid #1c2537; }
 </style>
 
 <div class="admin-root">
@@ -109,7 +112,7 @@
   <button class="active" onclick="switchTab('dashboard', this)">📊 داشبورد</button>
   <button onclick="switchTab('channels', this)">📢 کانال‌ها</button>
   <button onclick="switchTab('ai', this)">🤖 هوش مصنوعی</button>
-  <button onclick="switchTab('settings', this)">⚙️ تنظیمات</button>
+  <button onclick="switchTab('settings', this)">⚙️ تنظیمات و شبکه</button>
 </div>
 
 {% with msgs = get_flashed_messages() %}
@@ -141,26 +144,26 @@
   <!-- Stats -->
   <div class="stat-grid">
     <div class="stat">
-      <div class="num" id="stat-products">{{ counts.values()|sum if counts else 0 }}</div>
-      <div class="lbl">📦 کل پیام‌های ذخیره‌شده</div>
+      <div class="num">{{ product_counts.values()|sum if product_counts else 0 }}</div>
+      <div class="lbl">📦 محصولات گروه‌بندی‌شده</div>
     </div>
     <div class="stat">
-      <div class="num">{{ counts.keys()|length }}</div>
-      <div class="lbl">📢 کانال‌های فعال</div>
+      <div class="num">{{ counts.values()|sum if counts else 0 }}</div>
+      <div class="lbl">💬 کل پیام‌های ذخیره‌شده</div>
     </div>
     <div class="stat">
-      <div class="num" style="color:#22c55e;">{{ 'فعال' if settings.live_listen else 'غیرفعال' }}</div>
-      <div class="lbl">🔄 دریافت خودکار</div>
+      <div class="num" style="color:{{ '#22c55e' if settings.live_listen else '#ef4444' }};">{{ 'فعال' if settings.live_listen else 'غیرفعال' }}</div>
+      <div class="lbl">🔄 دریافت خودکار ({{ settings.refresh_interval }}s)</div>
     </div>
     <div class="stat">
-      <div class="num">{{ settings.refresh_interval }}s</div>
-      <div class="lbl">⏱ فاصله بررسی</div>
+      <div class="num" style="color:{{ '#22c55e' if publish_on else '#8fa0b8' }};">{{ 'متصل' if publish_on else 'محلی' }}</div>
+      <div class="lbl">🌐 انتشار به سایت</div>
     </div>
   </div>
 
   <!-- Quick Actions -->
   <h2>⚡ عملیات سریع</h2>
-  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:24px;">
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:20px;">
     {% for ch in counts.keys() %}
       <form method="post" action="{{ url_for('admin_fetch') }}" style="margin:0;">
         <input type="hidden" name="channel" value="{{ ch }}">
@@ -168,15 +171,22 @@
       </form>
       <form method="post" action="{{ url_for('admin_group_products') }}" style="margin:0;">
         <input type="hidden" name="channel" value="{{ ch }}">
-        <button class="abtn abtn-success" type="submit">🧩 گروه‌بندی {{ ch }}</button>
+        <input type="hidden" name="only_ungrouped" value="1">
+        <button class="abtn abtn-success" type="submit">🧩 گروه‌بندی جدیدها</button>
       </form>
+      <button class="abtn abtn-secondary" type="button" onclick="syncMediaPaths('{{ ch }}')">🔗 همگام‌سازی لینک‌ها با سایت</button>
+      <button class="abtn abtn-secondary" type="button" onclick="runMediaSelftest('{{ ch }}')">🩺 تست لینک رسانه‌ها</button>
     {% endfor %}
   </div>
+  <div id="quick-action-result" style="margin-bottom:16px;"></div>
 
-  <!-- Telegram session status -->
+  <!-- Telegram & AI status -->
   <div class="session-status">
     <div class="session-dot {{ 'on' if has_session else 'off' }}"></div>
     <span>{{ '✅ سشن تلگرام فعال است' if has_session else '❌ سشن تلگرام تنظیم نشده' }}</span>
+    <span style="color:#26324c;">|</span>
+    <div class="session-dot {{ 'on' if ai_key_set else 'off' }}"></div>
+    <span>🤖 هوش مصنوعی: {{ (ai_effective.model or 'تنظیم نشده') if ai_key_set else 'غیرفعال' }}</span>
     {% if not has_session %}
       <span style="color:#8fa0b8;font-size:12px;margin-inline-start:8px;">→ از تب تنظیمات وارد شوید</span>
     {% endif %}
@@ -184,8 +194,11 @@
 
   <!-- Recent logs preview -->
   <div style="background:#171f2e;border:1px solid #26324c;border-radius:12px;padding:16px;">
-    <h2 style="font-size:14px;margin:0 0 10px;">📝 آخرین فعالیت‌ها</h2>
-    <div id="recent-activity" style="font-size:12px;color:#8fa0b8;font-family:monospace;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h2 style="font-size:14px;margin:0;">📝 آخرین پیام‌ها و وضعیت هوش مصنوعی</h2>
+      <button class="abtn abtn-secondary abtn-sm" onclick="loadRecentActivity()">تازه‌سازی</button>
+    </div>
+    <div id="recent-activity" style="font-size:13px;color:#8fa0b8;">
       <span class="spinner"></span> در حال بارگذاری...
     </div>
   </div>
@@ -200,8 +213,8 @@
       <div>
         <div class="channel-name">@{{ ch }}</div>
         <div class="channel-stats">
+          <span>📦 {{ product_counts.get(ch, 0) }} محصول</span>
           <span>💬 {{ c }} پیام</span>
-          <span>📦 {{ c }} آیتم</span>
         </div>
       </div>
       <span class="status-badge status-online">● فعال</span>
@@ -218,12 +231,17 @@
       </form>
       <form method="post" action="{{ url_for('admin_group_products') }}" style="margin:0;">
         <input type="hidden" name="channel" value="{{ ch }}">
-        <button class="abtn abtn-success abtn-sm" type="submit">🧩 گروه‌بندی</button>
+        <input type="hidden" name="only_ungrouped" value="1">
+        <button class="abtn abtn-success abtn-sm" type="submit">🧩 گروه‌بندی جدیدها</button>
+      </form>
+      <form method="post" action="{{ url_for('admin_group_products') }}" style="margin:0;">
+        <input type="hidden" name="channel" value="{{ ch }}">
+        <button class="abtn abtn-secondary abtn-sm" type="submit">🧩 گروه‌بندی کل کانال</button>
       </form>
       <form method="post" action="{{ url_for('admin_republish') }}" style="margin:0;">
         <input type="hidden" name="channel" value="{{ ch }}">
-        <input type="hidden" name="limit" value="500">
-        <button class="abtn abtn-secondary abtn-sm" type="submit">📤 انتشار مجدد</button>
+        <input type="hidden" name="limit" value="0">
+        <button class="abtn abtn-secondary abtn-sm" type="submit">📤 همگام‌سازی کامل با سایت</button>
       </form>
       <form method="post" action="{{ url_for('admin_harvest') }}" style="margin:0;">
         <input type="hidden" name="channel" value="{{ ch }}">
@@ -232,7 +250,7 @@
       </form>
       <form method="post" action="{{ url_for('admin_repair_media') }}" style="margin:0;">
         <input type="hidden" name="channel" value="{{ ch }}">
-        <button class="abtn abtn-secondary abtn-sm" type="submit">🛠 بازیابی رسانه</button>
+        <button class="abtn abtn-secondary abtn-sm" type="submit">🛠 بازیابی رسانه 404</button>
       </form>
     </div>
   </div>
@@ -240,81 +258,7 @@
   <div class="admin-flash info">کانالی ثبت نشده — از تب تنظیمات اضافه کنید.</div>
   {% endfor %}
 
-  <a href="https://stlkala.com/gallery.php" target="_blank" class="abtn abtn-success" style="margin-top:12px;">🖼 مشاهده گالری ↗</a>
-</div>
-
-<!-- ═══════ Settings Tab ═══════ -->
-<div id="tab-settings" style="display:none;">
-
-  <div class="admin-form" style="margin-bottom:16px;">
-    <h2 style="font-size:15px;">⚙️ تنظیمات دریافت</h2>
-    <form method="post" action="{{ url_for('admin_save') }}">
-      <div class="form-row">
-        <div>
-          <label>فاصله دریافت خودکار (ثانیه)</label>
-          <input type="number" name="refresh_interval" min="15" value="{{ settings.refresh_interval }}">
-        </div>
-        <div>
-          <label>سقف تاریخچه</label>
-          <input type="number" name="history_limit" min="0" value="{{ settings.history_limit }}">
-        </div>
-        <div>
-          <label>سقف ذخیره</label>
-          <input type="number" name="max_stored" min="10" value="{{ settings.max_stored }}">
-        </div>
-        <div>
-          <label>نمایش در صفحه عمومی</label>
-          <input type="number" name="display_limit" min="1" value="{{ settings.display_limit }}">
-        </div>
-      </div>
-      <label>کانال‌ها (هر خط یک نام)</label>
-      <textarea name="channels">{{ settings.channels|join('\n') }}</textarea>
-      <div class="checkbox-row">
-        <input type="checkbox" id="live" name="live_listen" {{ 'checked' if settings.live_listen }}>
-        <span for="live">دریافت خودکار فعال</span>
-      </div>
-      <input type="hidden" name="engine" value="telethon">
-      <input type="hidden" name="web_max_pages" value="5">
-      <button class="abtn abtn-primary" type="submit" style="margin-top:12px;">💾 ذخیره تنظیمات</button>
-    </form>
-  </div>
-
-  {% if not has_session %}
-  <div class="admin-form" style="margin-bottom:16px;">
-    <h2 style="font-size:15px;">🔐 ورود تلگرام</h2>
-    <form method="post" action="{{ url_for('tg_send_code') }}">
-      <div class="form-row">
-        <div>
-          <label>api_id</label>
-          <input type="text" name="api_id" value="{{ api_id_env }}" placeholder="123456">
-        </div>
-        <div>
-          <label>api_hash</label>
-          <input type="text" name="api_hash" value="{{ api_hash_env }}" placeholder="a1b2c3...">
-        </div>
-        <div>
-          <label>شماره تلفن</label>
-          <input type="text" name="phone" placeholder="+98912...">
-        </div>
-      </div>
-      <button class="abtn abtn-secondary" type="submit">📨 ارسال کد</button>
-    </form>
-    <form method="post" action="{{ url_for('tg_signin') }}" style="margin-top:14px;">
-      <div class="form-row">
-        <div>
-          <label>کد ۵ رقمی</label>
-          <input type="text" name="code" placeholder="12345">
-        </div>
-        <div>
-          <label>رمز 2FA (اختیاری)</label>
-          <input type="password" name="password">
-        </div>
-      </div>
-      <button class="abtn abtn-primary" type="submit">✅ تکمیل ورود</button>
-    </form>
-  </div>
-  {% endif %}
-
+  <a href="https://stlkala.com/gallery.php" target="_blank" rel="noopener" class="abtn abtn-success" style="margin-top:12px;">🖼 مشاهده گالری ↗</a>
 </div>
 
 <!-- ═══════ AI Tab ═══════ -->
@@ -323,25 +267,28 @@
   <div class="admin-form">
     <h2 style="font-size:15px;">🤖 تنظیمات هوش مصنوعی</h2>
     <div style="color:#8fa0b8;font-size:13px;margin-bottom:12px;">
-      عنوان، توضیح، دسته‌بندی و تگ فارسی محصولات تولید می‌شود.
-      اگر خالی بگذارید، از متغیرهای محیطی Railway استفاده می‌شود.
+      تنظیمات فعال فعلی:
+      <code style="color:#93c5fd;">{{ ai_effective.base_url or 'تنظیم نشده' }}</code> |
+      مدل: <code style="color:#93c5fd;">{{ ai_effective.model or '-' }}</code> |
+      کلید: <b style="color:{{ '#22c55e' if ai_key_set else '#ef4444' }}">{{ 'تنظیم شده ✓' if ai_key_set else 'تنظیم نشده' }}</b>
+      <br>اگر فیلدی را خالی بگذارید، از متغیر محیطی Railway استفاده می‌شود.
     </div>
     <form method="post" action="{{ url_for('admin_ai_save') }}">
       <div class="form-row">
         <div>
           <label>آدرس پایه API</label>
-          <input type="text" name="ai_base_url" value="{{ settings.ai_base_url }}" placeholder="https://api.gapgpt.app/v1" dir="ltr">
+          <input type="text" name="ai_base_url" value="{{ settings.ai_base_url }}" placeholder="{{ ai_effective.base_url or 'https://api.gapgpt.app/v1' }}" dir="ltr">
         </div>
         <div>
           <label>نام مدل</label>
-          <input type="text" name="ai_model" value="{{ settings.ai_model }}" placeholder="gpt-6-luna" dir="ltr">
+          <input type="text" name="ai_model" value="{{ settings.ai_model }}" placeholder="{{ ai_effective.model or 'gpt-4o-mini' }}" dir="ltr">
         </div>
       </div>
-      <label>کلید API</label>
-      <input type="password" name="ai_api_key" value="{{ settings.ai_api_key }}" placeholder="sk-... (خالی = بدون تغییر)" dir="ltr">
+      <label>کلید API جدید</label>
+      <input type="password" name="ai_api_key" value="" autocomplete="new-password" placeholder="{{ 'کلید از قبل ذخیره شده — برای تغییر، کلید جدید وارد کنید' if ai_key_set else 'sk-...' }}" dir="ltr">
       <div class="checkbox-row">
         <input type="checkbox" id="ai_vision" name="ai_vision" {{ 'checked' if settings.ai_vision }}>
-        <span for="ai_vision">تحلیل بینایی عکس (عنوان/توضیح از روی خود تصویر — کندتر ولی دقیق‌تر)</span>
+        <label for="ai_vision">تحلیل بینایی عکس (تولید عنوان/توضیح از روی خود تصویر — دقیق‌تر ولی کندتر)</label>
       </div>
       <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
         <button class="abtn abtn-primary" type="submit">💾 ذخیره</button>
@@ -355,11 +302,128 @@
     <h2 style="font-size:14px;margin:0 0 8px;">ℹ️ راهنما</h2>
     <ul style="color:#8fa0b8;font-size:13px;line-height:2;padding-inline-start:20px;margin:0;">
       <li><b>آدرس پایه:</b> سازگار با OpenAI — بدون <code>/chat/completions</code></li>
-      <li><b>تحلیل بینایی:</b> مدل باید قابلیت image_upload داشته باشد</li>
-      <li><b>خاموش کردن vision:</b> برای برداشت سریع تاریخچه، غیرفعال کنید</li>
-      <li>تغییرات بلافاصله روی دریافت‌ها و گروه‌بندی‌های بعدی اعمال می‌شود</li>
+      <li><b>تحلیل بینایی:</b> مدل باید قابلیت image_url داشته باشد</li>
+      <li><b>پس از تغییر کلید API:</b> دکمه «تست اتصال» را بزنید و سپس از تب کانال‌ها «همگام‌سازی کامل با سایت» یا «گروه‌بندی کل کانال» را اجرا کنید</li>
     </ul>
   </div>
+</div>
+
+<!-- ═══════ Settings Tab ═══════ -->
+<div id="tab-settings" style="display:none;">
+
+  <div class="admin-form" style="margin-bottom:16px;">
+    <h2 style="font-size:15px;">⚙️ تنظیمات دریافت</h2>
+    <form method="post" action="{{ url_for('admin_save') }}">
+      <div class="form-row">
+        <div>
+          <label>موتور دریافت</label>
+          <select name="engine">
+            <option value="telethon" {{ 'selected' if settings.engine == 'telethon' }}>Telethon (کامل با دانلود فایل)</option>
+            <option value="web" {{ 'selected' if settings.engine == 'web' }}>پیش‌نمایش وب t.me/s (بدون API)</option>
+          </select>
+        </div>
+        <div>
+          <label>فاصله دریافت خودکار (ثانیه)</label>
+          <input type="number" name="refresh_interval" min="15" value="{{ settings.refresh_interval }}">
+        </div>
+        <div>
+          <label>سقف تاریخچه</label>
+          <input type="number" name="history_limit" min="0" value="{{ settings.history_limit }}">
+        </div>
+        <div>
+          <label>سقف ذخیره JSON</label>
+          <input type="number" name="max_stored" min="10" value="{{ settings.max_stored }}">
+        </div>
+        <div>
+          <label>نمایش در صفحه عمومی</label>
+          <input type="number" name="display_limit" min="1" value="{{ settings.display_limit }}">
+        </div>
+        <div>
+          <label>حداکثر صفحات وب</label>
+          <input type="number" name="web_max_pages" min="1" value="{{ settings.web_max_pages }}">
+        </div>
+      </div>
+      <label>کانال‌ها (هر خط یک نام کاربری بدون @)</label>
+      <textarea name="channels" dir="ltr">{{ settings.channels|join('\n') }}</textarea>
+      <div class="checkbox-row">
+        <input type="checkbox" id="live" name="live_listen" {{ 'checked' if settings.live_listen }}>
+        <label for="live">دریافت خودکار فعال</label>
+      </div>
+      <button class="abtn abtn-primary" type="submit" style="margin-top:12px;">💾 ذخیره تنظیمات</button>
+    </form>
+  </div>
+
+  <!-- Relay & Network Diagnostics -->
+  <div class="admin-form" style="margin-bottom:16px;">
+    <h2 style="font-size:15px;">🌐 مسیر اتصال و عیب‌یابی شبکه</h2>
+    <form method="post" action="{{ url_for('admin_relay') }}">
+      <div class="form-row">
+        <div>
+          <label>حالت رله</label>
+          <select name="relay_mode">
+            <option value="none" {{ 'selected' if settings.relay_mode == 'none' }}>مستقیم (بدون پروکسی)</option>
+            <option value="proxy" {{ 'selected' if settings.relay_mode == 'proxy' }}>پروکسی SOCKS5 / HTTP</option>
+            <option value="base_url" {{ 'selected' if settings.relay_mode == 'base_url' }}>آدرس پایه سفارشی (فقط موتور وب)</option>
+          </select>
+        </div>
+        <div>
+          <label>آدرس پروکسی</label>
+          <input type="text" name="relay_proxy" value="{{ settings.relay_proxy }}" placeholder="socks5://user:pass@host:1080" dir="ltr">
+        </div>
+        <div>
+          <label>آدرس پایه وب (اختیاری)</label>
+          <input type="text" name="relay_base_url" value="{{ settings.relay_base_url }}" placeholder="https://worker.example.workers.dev" dir="ltr">
+        </div>
+      </div>
+      <div class="checkbox-row">
+        <input type="checkbox" id="force_ipv4" name="force_ipv4" {{ 'checked' if settings.force_ipv4 }}>
+        <label for="force_ipv4">اجبار اتصال روی IPv4</label>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+        <button class="abtn abtn-primary" type="submit">💾 ذخیره مسیر اتصال</button>
+        <button class="abtn abtn-secondary" type="button" onclick="runDiag('{{ url_for("tg_test") }}')">📡 تست اتصال تلگرام</button>
+        <button class="abtn abtn-secondary" type="button" onclick="runDiag('{{ url_for("admin_diagnose") }}')">🔍 عیب‌یابی کامل شبکه</button>
+      </div>
+    </form>
+    <div id="net-diag-result" class="diag-box"></div>
+  </div>
+
+  {% if not has_session %}
+  <div class="admin-form" style="margin-bottom:16px;">
+    <h2 style="font-size:15px;">🔐 ورود تلگرام</h2>
+    <form method="post" action="{{ url_for('tg_send_code') }}">
+      <div class="form-row">
+        <div>
+          <label>api_id</label>
+          <input type="text" name="api_id" value="{{ api_id_env }}" placeholder="123456" dir="ltr">
+        </div>
+        <div>
+          <label>api_hash</label>
+          <input type="password" name="api_hash" value="" placeholder="{{ 'تنظیم شده — خالی = بدون تغییر' if api_hash_set else 'a1b2c3...' }}" dir="ltr">
+        </div>
+        <div>
+          <label>شماره تلفن</label>
+          <input type="text" name="phone" placeholder="+98912..." dir="ltr">
+        </div>
+      </div>
+      <button class="abtn abtn-secondary" type="submit" style="margin-top:10px;">📨 ارسال کد</button>
+    </form>
+    <form method="post" action="{{ url_for('tg_signin') }}" style="margin-top:14px;">
+      <div class="form-row">
+        <div>
+          <label>کد ۵ رقمی</label>
+          <input type="text" name="code" placeholder="12345" dir="ltr">
+        </div>
+        <div>
+          <label>رمز 2FA (اختیاری)</label>
+          <input type="password" name="password">
+        </div>
+      </div>
+      <button class="abtn abtn-primary" type="submit" style="margin-top:10px;">✅ تکمیل ورود</button>
+    </form>
+  </div>
+  {% endif %}
+
 </div>
 
 </div><!-- .admin-root -->
@@ -375,47 +439,137 @@ function switchTab(name, btn) {
   });
 }
 
+function esc(s) {
+  const d = document.createElement('div');
+  d.textContent = s == null ? '' : String(s);
+  return d.innerHTML;
+}
+
 // ═══════ Job Status (live) ═══════
 let jobTimer = null;
 
 async function checkJob() {
+  if (jobTimer) { clearTimeout(jobTimer); jobTimer = null; }
   const el = document.getElementById('job-content');
   try {
     const r = await fetch('{{ url_for("admin_job_status") }}', {cache:'no-store'});
     const d = await r.json();
     if (d.running) {
-      const pct = Math.min((d.elapsed / 600) * 100, 95); // estimate 10 min
+      const pct = Math.min((d.elapsed / 300) * 100, 95);
       el.innerHTML = `
         <div style="display:flex;justify-content:space-between;align-items:center;">
-          <span style="color:#4f8cff;">⏳ ${d.channel}</span>
-          <span style="color:#8fa0b8;">${d.elapsed}s</span>
+          <span style="color:#4f8cff;">⏳ ${esc(d.channel)}</span>
+          <span style="color:#8fa0b8;">${esc(d.elapsed)}s</span>
         </div>
         <div class="job-bar"><div class="job-bar-fill" style="width:${pct}%"></div></div>`;
-      if (!jobTimer) jobTimer = setTimeout(checkJob, 5000);
+      jobTimer = setTimeout(checkJob, 4000);
     } else if (d.result) {
       const res = d.result;
       let msg = '';
       if (res.ok) {
         if (res.products !== undefined) msg = `✅ برداشت: ${res.products}/${res.target} محصول (${res.rounds} دور)`;
-        else if (res.grouped !== undefined) msg = `✅ گروه‌بندی: ${res.grouped} محصول`;
-        else if (res.uploaded !== undefined) msg = `✅ مهاجرت: ${res.uploaded} فایل`;
-        else if (res.recovered !== undefined) msg = `✅ بازیابی: ${res.recovered} رسانه`;
-        else msg = `✅ دریافت: ${res.new||0} جدید، ${res.published||0} منتشرشده`;
+        else if (res.grouped !== undefined) msg = `✅ گروه‌بندی: ${res.grouped} محصول (ردشده: ${res.skipped||0}، خطا: ${res.failed||0})`;
+        else if (res.uploaded !== undefined) msg = `✅ مهاجرت: ${res.uploaded} فایل (خطا: ${res.failed||0})`;
+        else if (res.recovered !== undefined) msg = `✅ بازیابی: ${res.recovered} رسانه (خطا: ${res.failed||0})`;
+        else msg = `✅ پردازش: ${res.new||0} پیام، منتشرشده: ${res.published||0}${res.ai_generated ? '، AI: ' + res.ai_generated : ''}${res.ftp_errors ? '، خطا: ' + res.ftp_errors : ''}`;
       } else {
         msg = `❌ ${res.error || 'خطا'}`;
       }
-      el.innerHTML = `<div class="admin-flash ${res.ok?'ok':'err'}" style="margin:0;">${msg}</div>`;
-      if (jobTimer) { clearTimeout(jobTimer); jobTimer = null; }
+      el.innerHTML = `<div class="admin-flash ${res.ok?'ok':'err'}" style="margin:0;">${esc(msg)}</div>`;
     } else {
       el.innerHTML = '<span style="color:#8fa0b8;">فعالیتی در جریان نیست</span>';
     }
   } catch(e) {
-    el.innerHTML = `<span style="color:#ef4444;">خطا: ${e}</span>`;
+    el.innerHTML = `<span style="color:#ef4444;">خطا: ${esc(e)}</span>`;
   }
 }
 
-// Auto-check on page load
-checkJob();
+// ═══════ Recent Activity ═══════
+async function loadRecentActivity() {
+  const el = document.getElementById('recent-activity');
+  el.innerHTML = '<span class="spinner"></span> در حال بارگذاری...';
+  try {
+    const r = await fetch('{{ url_for("admin_recent_activity") }}', {cache:'no-store'});
+    const d = await r.json();
+    if (!d.ok) {
+      el.innerHTML = `<span style="color:#ef4444;">خطا: ${esc(d.error)}</span>`;
+      return;
+    }
+    let html = '';
+    if (d.recent_ai && d.recent_ai.last_error) {
+      html += `<div class="admin-flash err" style="margin-bottom:10px;font-size:12px;">⚠️ آخرین خطای AI: <code>${esc(d.recent_ai.last_error)}</code></div>`;
+    }
+    if (!d.items || !d.items.length) {
+      html += '<div style="color:#8fa0b8;">هنوز پیامی ثبت نشده است.</div>';
+    } else {
+      html += '<table class="admin-table"><thead><tr><th>شناسه</th><th>عنوان</th><th>پوشه محصول</th><th>AI</th><th>رسانه</th></tr></thead><tbody>';
+      for (const it of d.items) {
+        const aiBadge = it.ai_status === 'generated'
+          ? '<span class="status-badge status-online">تولیدشده</span>'
+          : '<span class="status-badge status-idle">پایه</span>';
+        const urlBadge = it.has_url ? '✅' : (it.has_media ? '⚠️' : '—');
+        html += `<tr><td>#${esc(it.id)}</td><td>${esc(it.title)}</td><td dir="ltr" style="font-size:11px;color:#8fa0b8;">${esc(it.product_folder || '—')}</td><td>${aiBadge}</td><td>${urlBadge}</td></tr>`;
+      }
+      html += '</tbody></table>';
+    }
+    el.innerHTML = html;
+  } catch(e) {
+    el.innerHTML = `<span style="color:#ef4444;">خطا: ${esc(e)}</span>`;
+  }
+}
+
+// ═══════ Quick Tools ═══════
+async function syncMediaPaths(ch) {
+  const box = document.getElementById('quick-action-result');
+  box.innerHTML = '<div class="admin-flash info"><span class="spinner"></span> در حال همگام‌سازی لینک‌های @' + esc(ch) + ' با دیتابیس سایت...</div>';
+  try {
+    const r = await fetch('{{ url_for("admin_sync_media_paths") }}', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({channel: ch, push_all: true})
+    });
+    const d = await r.json();
+    if (d.ok) {
+      box.innerHTML = `<div class="admin-flash ok">✅ همگام‌سازی کامل شد — اصلاح‌شده: ${esc(d.fixed)}، ارسال‌شده به سایت: ${esc(d.pushed)}، خطا: ${esc(d.push_errors)}</div>`;
+    } else {
+      box.innerHTML = `<div class="admin-flash err">❌ خطا: ${esc(d.error || ('خطاها: ' + d.push_errors))}</div>`;
+    }
+  } catch(e) {
+    box.innerHTML = `<div class="admin-flash err">❌ ${esc(e)}</div>`;
+  }
+}
+
+async function runMediaSelftest(ch) {
+  const box = document.getElementById('quick-action-result');
+  box.innerHTML = '<div class="admin-flash info"><span class="spinner"></span> در حال تست ۲۰ لینک تصادفی از @' + esc(ch) + '...</div>';
+  try {
+    const r = await fetch('{{ url_for("admin_media_selftest") }}?channel=' + encodeURIComponent(ch), {cache:'no-store'});
+    const d = await r.json();
+    let html = `<div class="admin-flash ${d.fail === 0 ? 'ok' : 'err'}">🩺 نتیجه تست رسانه‌ها: ${esc(d.ok)}/${esc(d.sampled)} سالم (از کل ${esc(d.total_media)} رسانه)</div>`;
+    if (d.fail > 0 && d.results) {
+      html += '<div class="diag-box">' + d.results.filter(x => x.status !== 200).map(x =>
+        `<div class="diag-row">❌ #${esc(x.id)} — وضعیت <b>${esc(x.status)}</b> — <span dir="ltr">${esc(x.url)}</span></div>`
+      ).join('') + '</div>';
+    }
+    box.innerHTML = html;
+  } catch(e) {
+    box.innerHTML = `<div class="admin-flash err">❌ ${esc(e)}</div>`;
+  }
+}
+
+async function runDiag(url) {
+  const box = document.getElementById('net-diag-result');
+  box.innerHTML = '<span class="spinner"></span> در حال بررسی شبکه...';
+  try {
+    const r = await fetch(url, {cache:'no-store'});
+    const d = await r.json();
+    box.innerHTML = (d.checks || []).map(c =>
+      `<div class="diag-row">${c.ok ? '✅' : '❌'} <b>${esc(c.name)}</b> ${c.detail ? '— <span style="color:#8fa0b8;">' + esc(c.detail) + '</span>' : ''}</div>`
+    ).join('');
+  } catch(e) {
+    box.innerHTML = `<div class="admin-flash err">❌ ${esc(e)}</div>`;
+  }
+}
 
 // ═══════ AI Test ═══════
 async function testAI() {
@@ -425,20 +579,18 @@ async function testAI() {
     const r = await fetch('{{ url_for("admin_ai_test") }}', {cache:'no-store'});
     const d = await r.json();
     if (d.ok) {
-      el.innerHTML = `<div class="admin-flash ok">✅ اتصال موفق — مدل: <b>${d.model}</b><br><small style="color:#8fa0b8;">پاسخ: ${d.response}</small></div>`;
+      el.innerHTML = `<div class="admin-flash ok">✅ اتصال موفق — مدل: <b>${esc(d.model)}</b><br><small style="color:#8fa0b8;">پاسخ: ${esc(d.response)}</small></div>`;
     } else {
-      el.innerHTML = `<div class="admin-flash err">❌ ${d.error}</div>`;
+      el.innerHTML = `<div class="admin-flash err">❌ ${esc(d.error)}</div>`;
     }
   } catch(e) {
-    el.innerHTML = `<div class="admin-flash err">❌ خطا: ${e}</div>`;
+    el.innerHTML = `<div class="admin-flash err">❌ خطا: ${esc(e)}</div>`;
   }
 }
 
-// ═══════ Auto-refresh job status while running ═══════
-setInterval(() => {
-  const el = document.getElementById('job-content');
-  if (el && el.innerHTML.includes('⏳')) checkJob();
-}, 10000);
+// Auto-load on page open
+checkJob();
+loadRecentActivity();
 </script>
 
 {% endblock %}
