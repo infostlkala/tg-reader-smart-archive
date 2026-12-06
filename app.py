@@ -1659,9 +1659,8 @@ def admin_clean_archives():
                     m["media_url"] = publisher.encode_media_url(pub_cfg["media_base_url"], new_rel)
                 m["media_mime"] = "application/zip"
                 m["archive_cleaned"] = True
-                updated.append(m)
-
-                # ارسال متادیتای به‌روزشده به سایت
+                # ذخیره فوری هر فایل در SQLite و ارسال متادیتای به‌روزشده به سایت
+                store.upsert_messages(channel, [m])
                 publisher.post_metadata(publisher.build_payload(m, channel=channel), pub_cfg)
                 cleaned += 1
                 stripped_total += len(res.get("removed") or [])
@@ -1672,8 +1671,6 @@ def admin_clean_archives():
             finally:
                 _sh.rmtree(tmp_dir, ignore_errors=True)
 
-        if updated:
-            store.upsert_messages(channel, updated)
         with _job_lock:
             _job_state = {"running": False, "channel": channel, "started": 0,
                           "result": {"ok": failed == 0 or cleaned > 0,

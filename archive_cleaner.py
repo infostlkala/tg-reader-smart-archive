@@ -52,11 +52,10 @@ def transliterate_to_ascii(text: str) -> str:
 def clean_english_slug(text: str, fallback: str = "model", max_len: int = 62) -> str:
     """تبدیل رشته (روسی/فارسی/انگلیسی) به اسلاگ تمیز انگلیسی بدون پسوندهای تکراری."""
     s = transliterate_to_ascii(text)
-    # حذف پسوند فایل و پسوندهای قدیمی stlkala.com و شناسه عددی ابتدای نام
+    # حذف پسوند فایل و پسوندهای قدیمی/بریده‌شده stlkala.com و شناسه عددی ابتدای نام
     s = re.sub(r"^\d{3,8}[_-]+", "", s)
-    s = re.sub(r"(?:[-_.\s]*stlkala[-.]?com)+$", "", s)
+    s = re.sub(r"(?:[-_.\s]*(?:zip|rar|7z|stl|3mf))?[-_.\s]*stlkal[a-z0-9._-]*$", "", s)
     s = re.sub(r"(?:[-_.\s]*(?:zip|rar|7z|stl|3mf|obj|step|stp|gcode))+$", "", s)
-    s = re.sub(r"(?:[-_.\s]*stlkala[-.]?com)+$", "", s)
     s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
     s = re.sub(r"-{2,}", "-", s)[:max_len].strip("-")
     return s or fallback
