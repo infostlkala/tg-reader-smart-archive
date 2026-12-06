@@ -20,6 +20,7 @@ import scraper
 import tg_client
 import publisher
 import products
+import archive_cleaner
 
 # ---------- متغیرهای محیطی (در پنل Railway/لیارا تنظیم می‌شوند) ----------
 # روی Railway یک Volume بچسبانید (مثلاً /data) و DATA_DIR را همان قرار دهید؛
@@ -352,6 +353,34 @@ def _auto_group_new(channel: str, new_msgs: list) -> int:
         return 0
 
 
+def _clean_local_archive_for_msg(msg: dict, media_root: str) -> dict | None:
+    """پاک‌سازی خودکار فایل آرشیو/مدل دانلودشده: حذف logo.jpeg و README.txt،
+    نام‌گذاری انگلیسی با پسوند stlkala.com و زیپ مجدد پیش از آپلود به سایت."""
+    if not media_root or not msg.get("media_path"):
+        return None
+    if not products.is_file_post(msg):
+        return None
+    local_path = os.path.join(media_root, msg["media_path"].replace("/", os.sep))
+    if not os.path.isfile(local_path):
+        return None
+    res = archive_cleaner.clean_and_rezip(
+        local_path=local_path,
+        original_name=msg.get("media_name") or os.path.basename(local_path),
+        product_folder=msg.get("product_folder") or "",
+        msg_id=msg.get("id") or "",
+        caption=msg.get("text") or "",
+    )
+    if res.get("ok") and res.get("changed"):
+        msg["media_name"] = res["name"]
+        msg["media_path"] = os.path.relpath(res["path"], media_root).replace(os.sep, "/")
+        msg["media_mime"] = "application/zip"
+        msg["archive_cleaned"] = True
+        print(f"[clean] #{msg.get('id')}: stripped={res.get('removed')} -> {res['name']}", flush=True)
+    elif res.get("error"):
+        print(f"[clean] #{msg.get('id')}: skipped ({res['error']})", flush=True)
+    return res
+
+
 def do_fetch(channel: str, full_history: bool = False,
              offset_id: int = 0, fetch_limit: int | None = None,
              auto_group: bool = True) -> dict:
@@ -385,6 +414,8 @@ def do_fetch(channel: str, full_history: bool = False,
             if not res.get("ok"):
                 return {"ok": False, "new": 0, "error": res.get("error", "خطای ناشناخته")}
             msgs = [enrich_message(m, channel) for m in res["messages"]]
+            for m in msgs:
+                _clean_local_archive_for_msg(m, media_root)
             store.upsert_messages(channel, msgs)
             published, ftp_errors = 0, 0
             if do_publish and msgs:
@@ -1280,6 +1311,7 @@ def admin_repair_media():
                         continue
                     old.update({k: fresh[k] for k in ("media_name", "media_path",
                                                       "media_mime") if fresh.get(k)})
+                    _clean_local_archive_for_msg(old, tmp_root)
                     try:
                         if publisher.publish_message(old, pub_cfg,
                                                      media_root=tmp_root,
@@ -1525,6 +1557,132 @@ def _move_media_to_product(channel: str, folder: str, members: list,
                 m["media_url"] = publisher.encode_media_url(pub_cfg["media_base_url"], new_rel)
             moved_now += 1
     return already_ok + moved_now
+
+
+@app.route("/admin/clean-archives", methods=["POST"])
+def admin_clean_archives():
+    """پاک‌سازی و زیپ مجدد فایل‌های آرشیو موجود روی سایت:
+    دانلود فایل از سایت → حذف logo.jpeg و README.txt → زیپ مجدد با نام انگلیسی و پسوند stlkala.com →
+    آپلود روی FTP و حذف فایل خام قبلی + به‌روزرسانی متادیتا در SQLite و MySQL سایت."""
+    r = require_admin()
+    if r:
+        return r
+    global _job_state
+    channel = (request.form.get("channel") or _default_channel()).strip().lstrip("@")
+    raw_limit = int(request.form.get("limit", 100) or 0)
+    limit = 10**9 if raw_limit <= 0 else min(raw_limit, 1000)
+    force = request.form.get("force") == "1"
+    with _job_lock:
+        if _job_state.get("running"):
+            return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ کمی صبر کنید."))
+        _job_state = {"running": True, "channel": channel + " (clean-archives)",
+                      "result": None, "started": time.time()}
+
+    def job():
+        global _job_state
+        import tempfile as _tf
+        import shutil as _sh
+        pub_cfg = current_pub_cfg()
+        if not (publisher.publish_enabled(pub_cfg) and pub_cfg.get("ftp_host") and pub_cfg.get("ftp_user")):
+            with _job_lock:
+                _job_state = {"running": False, "channel": channel, "started": 0,
+                              "result": {"ok": False, "error": "FTP/endpoint تنظیم نشده است."}}
+            return
+
+        all_msgs = store.get_messages(channel, 10**9)
+        targets = []
+        for m in all_msgs:
+            if not products.is_file_post(m) or not m.get("media_url"):
+                continue
+            cur_name = m.get("media_name") or os.path.basename((m.get("media_path") or "").split("?")[0])
+            already_clean = bool(m.get("archive_cleaned")) or (
+                not force and archive_cleaner.is_already_branded_zip(cur_name)
+            )
+            if already_clean and not force:
+                continue
+            targets.append(m)
+            if len(targets) >= limit:
+                break
+
+        cleaned = failed = stripped_total = 0
+        hdrs = {"User-Agent": publisher.BROWSER_UA, "Accept": "*/*",
+                "Referer": pub_cfg.get("media_base_url") or "https://stlkala.com/"}
+        base_dir = (pub_cfg.get("ftp_remote_dir") or "").strip().strip("/")
+        updated = []
+
+        for m in targets:
+            tmp_dir = _tf.mkdtemp(prefix="tg-clean-")
+            try:
+                old_rel = (m.get("media_path") or "").lstrip("/")
+                old_fname = os.path.basename(old_rel) if old_rel else f"{m['id']}.zip"
+                dl_path = os.path.join(tmp_dir, old_fname)
+
+                # دانلود فایل فعلی از سایت به تمپ به‌صورت استریم
+                with requests.get(m["media_url"], headers=hdrs, stream=True, timeout=60) as resp:
+                    resp.raise_for_status()
+                    with open(dl_path, "wb") as f:
+                        for chunk in resp.iter_content(chunk_size=131072):
+                            if chunk:
+                                f.write(chunk)
+
+                res = archive_cleaner.clean_and_rezip(
+                    local_path=dl_path,
+                    original_name=m.get("media_name") or old_fname,
+                    product_folder=m.get("product_folder") or "",
+                    msg_id=m.get("id") or "",
+                    caption=m.get("text") or "",
+                )
+                if not res.get("ok"):
+                    raise RuntimeError(res.get("error") or "خطا در زیپ مجدد")
+
+                new_name = res["name"]
+                subdir = os.path.dirname(old_rel) if old_rel and "/" in old_rel else publisher.media_subdir(m)
+                remote_dir = f"{base_dir}/{subdir}" if base_dir else subdir
+                publisher.ftp_upload(res["path"], remote_dir, new_name, pub_cfg)
+
+                new_rel = f"{subdir}/{new_name}"
+                # حذف فایل خام قبلی روی FTP اگر نام تغییر کرده است
+                if old_rel and old_rel != new_rel:
+                    try:
+                        ftp = publisher._ftp_connect(pub_cfg)
+                        try:
+                            old_ftp = f"/{base_dir}/{old_rel}" if base_dir else f"/{old_rel}"
+                            ftp.delete(old_ftp)
+                        finally:
+                            publisher._ftp_close(ftp)
+                    except Exception:
+                        pass
+
+                m["media_name"] = new_name
+                m["media_path"] = new_rel
+                if pub_cfg.get("media_base_url"):
+                    m["media_url"] = publisher.encode_media_url(pub_cfg["media_base_url"], new_rel)
+                m["media_mime"] = "application/zip"
+                m["archive_cleaned"] = True
+                updated.append(m)
+
+                # ارسال متادیتای به‌روزشده به سایت
+                publisher.post_metadata(publisher.build_payload(m, channel=channel), pub_cfg)
+                cleaned += 1
+                stripped_total += len(res.get("removed") or [])
+                print(f"[clean-archives] #{m['id']}: stripped={res.get('removed')} -> {new_name}", flush=True)
+            except Exception as ce:
+                failed += 1
+                print(f"[clean-archives] #{m.get('id')} err: {str(ce)[:150]}", flush=True)
+            finally:
+                _sh.rmtree(tmp_dir, ignore_errors=True)
+
+        if updated:
+            store.upsert_messages(channel, updated)
+        with _job_lock:
+            _job_state = {"running": False, "channel": channel, "started": 0,
+                          "result": {"ok": failed == 0 or cleaned > 0,
+                                     "cleaned": cleaned, "stripped": stripped_total,
+                                     "failed": failed, "total_candidates": len(targets)}}
+
+    threading.Thread(target=job, daemon=True).start()
+    flash(f"پاک‌سازی و زیپ مجدد فایل‌های @{channel} شروع شد؛ نتیجه را از «وضعیت کار» ببینید.")
+    return redirect(url_for("admin"))
 
 
 @app.route("/admin/migrate-media", methods=["POST"])

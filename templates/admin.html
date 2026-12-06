@@ -253,6 +253,11 @@
         <input type="hidden" name="channel" value="{{ ch }}">
         <button class="abtn abtn-secondary abtn-sm" type="submit">🛠 بازیابی رسانه 404</button>
       </form>
+      <form method="post" action="{{ url_for('admin_clean_archives') }}" style="margin:0;">
+        <input type="hidden" name="channel" value="{{ ch }}">
+        <input type="hidden" name="limit" value="100">
+        <button class="abtn abtn-primary abtn-sm" type="submit">🧹 پاک‌سازی و زیپ stlkala.com</button>
+      </form>
     </div>
   </div>
   {% else %}
@@ -635,6 +640,7 @@ async function checkJob() {
         else if (res.grouped !== undefined) msg = `✅ گروه‌بندی: ${res.grouped} محصول (ردشده: ${res.skipped||0}، خطا: ${res.failed||0})`;
         else if (res.uploaded !== undefined) msg = `✅ مهاجرت: ${res.uploaded} فایل (خطا: ${res.failed||0})`;
         else if (res.recovered !== undefined) msg = `✅ بازیابی: ${res.recovered} رسانه (خطا: ${res.failed||0})`;
+        else if (res.cleaned !== undefined) msg = `✅ پاک‌سازی آرشیو: ${res.cleaned} فایل زیپ جدید (${res.stripped||0} فایل تبلیغاتی حذف شد، خطا: ${res.failed||0})`;
         else msg = `✅ پردازش: ${res.new||0} پیام، منتشرشده: ${res.published||0}${res.ai_generated ? '، AI: ' + res.ai_generated : ''}${res.ftp_errors ? '، خطا: ' + res.ftp_errors : ''}`;
       } else {
         msg = `❌ ${res.error || 'خطا'}`;
