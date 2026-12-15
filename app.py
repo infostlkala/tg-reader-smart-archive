@@ -2,6 +2,7 @@
 صفحه عمومی برای نمایش محتوا + صفحه ادمین محافظت‌شده با رمز برای تنظیم متغیرها."""
 import gc
 import os
+import sys
 import json
 import socket
 import threading
@@ -490,8 +491,9 @@ def do_fetch(channel: str, full_history: bool = False,
 
 
 _worker_lock_fh = None
-
-
+_worker_thread = None
+_worker_pid = 0
+_worker_start_lock = threading.Lock()
 WORKER_BATCH_LIMIT = max(1, int(os.environ.get("WORKER_BATCH_LIMIT", "10") or 10))
 
 
@@ -501,7 +503,7 @@ def _worker_loop():
     if os.environ.get("AUTO_HYDRATE", "1") != "0" and store.total_count() == 0:
         auto_hydrate_from_cloud(force=False, include_messages=True)
     time.sleep(5)  # فرصت کوتاه تا سرور HTTP کاملاً تثبیت شود
-    _log("worker", f"حلقه خودکار دریافت پیام‌ها فعال شد (batch={WORKER_BATCH_LIMIT})", "ok")
+    _log("worker", f"حلقه خودکار دریافت پیام‌ها فعال شد (pid={os.getpid()}, batch={WORKER_BATCH_LIMIT})", "ok")
     while True:
         s = store.get_settings()
         had_full_batch = False
@@ -519,39 +521,58 @@ def _worker_loop():
 
 
 def _start_worker():
-    # اگر چند instance اجرا شود، با قفل فایل فقط یکی حلقه را اجرا می‌کند.
-    # فایل‌هندل در متغیر سطح ماژول نگه داشته می‌شود تا توسط GC بسته نشود!
-    global _worker_lock_fh
-    lock_path = os.path.join(DATA_DIR, "worker.lock")
-    try:
-        if fcntl is not None:
-            fh = open(lock_path, "w")
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            _worker_lock_fh = fh
-        else:
-            if os.path.exists(lock_path):
-                try:
-                    os.remove(lock_path)
-                except OSError:
-                    print("[worker] another instance holds the lock; skipping", flush=True)
-                    return
-            open(lock_path, "x").close()
-        t = threading.Thread(target=_worker_loop, daemon=True)
-        t.start()
-        print("[worker] background loop started", flush=True)
-    except OSError:
-        print("[worker] another instance holds the lock; skipping", flush=True)
+    """راه‌اندازی ایمن ورکر در PID جاری (پس از fork در Gunicorn)."""
+    global _worker_lock_fh, _worker_thread, _worker_pid
+    pid = os.getpid()
+    if _worker_pid == pid and _worker_thread is not None and _worker_thread.is_alive():
+        return True
+    with _worker_start_lock:
+        if _worker_pid == pid and _worker_thread is not None and _worker_thread.is_alive():
+            return True
+        lock_path = os.path.join(DATA_DIR, "worker.lock")
+        try:
+            if fcntl is not None:
+                fh = open(lock_path, "w")
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _worker_lock_fh = fh
+            else:
+                if os.path.exists(lock_path):
+                    try:
+                        os.remove(lock_path)
+                    except OSError:
+                        return False
+                open(lock_path, "x").close()
+            t = threading.Thread(target=_worker_loop, daemon=True, name="tg-worker")
+            t.start()
+            _worker_thread = t
+            _worker_pid = pid
+            _log("worker", f"ترد ورکر در PID={pid} شروع به کار کرد", "ok")
+            return True
+        except OSError:
+            return False
 
 
-# بازیابی سریع تنظیمات/سشن (زیر ۱ ثانیه) برای بالا آمدن فوری سرور روی Render/PaaS؛
-# پیام‌های SQLite داخل ترد پس‌زمینه پیش از اولین دریافت بازیابی می‌شوند.
+# بازیابی سریع تنظیمات/سشن (زیر ۱ ثانیه) برای بالا آمدن فوری سرور روی Render/PaaS
 if os.environ.get("AUTO_HYDRATE", "1") != "0":
     auto_hydrate_from_cloud(force=False, include_messages=False)
 
-if os.environ.get("WORKER_ENABLED", "1") != "0":
-    _start_worker()
-elif os.environ.get("AUTO_HYDRATE", "1") != "0" and store.total_count() == 0:
-    threading.Thread(target=auto_hydrate_from_cloud, kwargs={"force": False, "include_messages": True}, daemon=True).start()
+
+@app.before_request
+def _ensure_worker_after_fork():
+    """در Gunicorn (به‌خصوص با --preload یا چند worker)، تردهای ساخته‌شده قبل از fork
+    از بین می‌روند؛ این هوک در اولین درخواست HTTP (مثل /health) ورکر را داخل PID واقعی روشن می‌کند."""
+    if os.environ.get("WORKER_ENABLED", "1") != "0":
+        if _worker_pid != os.getpid() or _worker_thread is None or not _worker_thread.is_alive():
+            _start_worker()
+
+
+# اگر بیرون از Gunicorn (مثلاً اجرای محلی python app.py) اجرا شد، بلافاصله ورکر را شروع کن
+_running_under_gunicorn = "gunicorn" in (sys.argv[0] if sys.argv else "").lower()
+if not _running_under_gunicorn:
+    if os.environ.get("WORKER_ENABLED", "1") != "0":
+        _start_worker()
+    elif os.environ.get("AUTO_HYDRATE", "1") != "0" and store.total_count() == 0:
+        threading.Thread(target=auto_hydrate_from_cloud, kwargs={"force": False, "include_messages": True}, daemon=True).start()
 
 
 # ---------- احراز هویت ادمین ----------
@@ -809,6 +830,7 @@ def health_check():
         "publish_on": publisher.publish_enabled(pub),
         "ftp_ready": bool(pub.get("ftp_host") and pub.get("ftp_user")),
         "worker_enabled": os.environ.get("WORKER_ENABLED", "1") != "0",
+        "worker_alive": bool(_worker_thread is not None and _worker_thread.is_alive() and _worker_pid == os.getpid()),
         "worker_paused": is_locally_paused(),
         "live_listen": bool(s.get("live_listen", True)),
         "channels": channels,
