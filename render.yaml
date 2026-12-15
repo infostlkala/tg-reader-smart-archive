@@ -5,7 +5,7 @@ services:
     plan: free
     autoDeploy: true
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 2 --timeout 120
     healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
@@ -14,6 +14,8 @@ services:
         value: /tmp/tg-data
       - key: WORKER_ENABLED
         value: "1"
+      - key: WORKER_BATCH_LIMIT
+        value: "10"
       - key: AUTO_HYDRATE
         value: "1"
       - key: SECRET_KEY

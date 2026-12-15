@@ -172,6 +172,9 @@ def fetch_messages(api_id: int, api_hash: str, session_string: str,
                 kwargs = {"limit": int(limit) if int(limit) > 0 else None}
                 if min_id:
                     kwargs["min_id"] = int(min_id)
+                    if not offset_id:
+                        # ترتیب قدیم→جدید تا در دریافت دسته‌ای (limit کوچک) پیام میانی جا نیفتد
+                        kwargs["reverse"] = True
                 if offset_id:
                     kwargs["offset_id"] = int(offset_id)
                 async for m in client.iter_messages(entity, **kwargs):

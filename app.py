@@ -1,5 +1,6 @@
 """Telegram Public Channel Reader — Flask app for Liara
 صفحه عمومی برای نمایش محتوا + صفحه ادمین محافظت‌شده با رمز برای تنظیم متغیرها."""
+import gc
 import os
 import json
 import socket
@@ -207,6 +208,8 @@ def auto_hydrate_from_cloud(force: bool = False, include_messages: bool = True) 
             for ch, ch_msgs in by_ch.items():
                 store.upsert_messages(ch, ch_msgs)
                 restored_messages += len(ch_msgs)
+            del msgs, by_ch
+            gc.collect()
             # اگر کانال‌ها هنوز روی پیش‌فرض telegram مانده‌اند، از کانال‌های دیتابیس پر کن
             cur_s = store.get_settings()
             if by_ch and (not cur_s.get("channels") or cur_s.get("channels") == ["telegram"]):
@@ -445,10 +448,13 @@ def do_fetch(channel: str, full_history: bool = False,
                         print(f"[publish] @{channel}#{m.get('id')}: {pe}", flush=True)
                 store.upsert_messages(channel, msgs)  # مسیر/URL نهایی رسانه به‌صورت دسته‌ای ذخیره شود
             grouped_cnt = _auto_group_new(channel, msgs) if auto_group else 0
-            return {"ok": True, "new": len(msgs), "title": res.get("title", ""),
-                    "downloaded": sum(1 for m in msgs if m.get("media_path")),
-                    "published": published, "ftp_errors": ftp_errors,
-                    "grouped": grouped_cnt}
+            out = {"ok": True, "new": len(msgs), "title": res.get("title", ""),
+                   "downloaded": sum(1 for m in msgs if m.get("media_path")),
+                   "published": published, "ftp_errors": ftp_errors,
+                   "grouped": grouped_cnt}
+            del msgs
+            gc.collect()
+            return out
         else:  # web
             msgs = scraper.fetch_new(channel,
                                      max_pages=s.get("web_max_pages", 5),
@@ -472,20 +478,30 @@ def do_fetch(channel: str, full_history: bool = False,
 _worker_lock_fh = None
 
 
+WORKER_BATCH_LIMIT = max(1, int(os.environ.get("WORKER_BATCH_LIMIT", "10") or 10))
+
+
 def _worker_loop():
     """حلقه پس‌زمینه: ابتدا در صورت خالی بودن SQLite پیام‌ها را از سایت بازیابی می‌کند،
-    سپس هر refresh_interval ثانیه همه کانال‌ها را چک می‌کند."""
+    سپس هر refresh_interval ثانیه در دسته‌های کوچک (سازگار با رم 512MB Render) کانال‌ها را چک می‌کند."""
     if os.environ.get("AUTO_HYDRATE", "1") != "0" and store.total_count() == 0:
         auto_hydrate_from_cloud(force=False, include_messages=True)
-    _log("worker", "حلقه خودکار دریافت پیام‌ها فعال شد", "ok")
+    time.sleep(5)  # فرصت کوتاه تا سرور HTTP کاملاً تثبیت شود
+    _log("worker", f"حلقه خودکار دریافت پیام‌ها فعال شد (batch={WORKER_BATCH_LIMIT})", "ok")
     while True:
         s = store.get_settings()
+        had_full_batch = False
         if s.get("live_listen", True) and not is_locally_paused():
             for ch in s.get("channels", []):
-                r = do_fetch(ch)
+                r = do_fetch(ch, fetch_limit=WORKER_BATCH_LIMIT)
+                if (r.get("new") or 0) >= WORKER_BATCH_LIMIT:
+                    had_full_batch = True
                 lvl = "err" if r.get("error") else ("ok" if r.get("new") else "info")
                 _log("worker", f"@{ch}: new={r.get('new')} pub={r.get('published', 0)} grp={r.get('grouped', 0)} err={r.get('error', '-')}", lvl)
-        time.sleep(max(15, int(s.get("refresh_interval", 60))))
+                gc.collect()
+        # اگر دسته کامل آمد (پیام‌های عقب‌افتاده هنوز هست)، ۱۵ ثانیه بعد دسته بعدی را بگیر
+        wait_s = 15 if had_full_batch else max(15, int(s.get("refresh_interval", 60)))
+        time.sleep(wait_s)
 
 
 def _start_worker():
