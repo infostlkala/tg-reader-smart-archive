@@ -167,9 +167,10 @@ def _sync_state_async(reason: str = "auto"):
     threading.Thread(target=_run, daemon=True).start()
 
 
-def auto_hydrate_from_cloud(force: bool = False) -> dict:
-    """بازیابی خودکار هنگام بالا آمدن سرور Railway جدید (حتی بدون Volume):
-    اگر سشن تلگرام یا پیام‌های SQLite خالی باشند، از دیتابیس دائمی سایت پر می‌شوند."""
+def auto_hydrate_from_cloud(force: bool = False, include_messages: bool = True) -> dict:
+    """بازیابی خودکار هنگام بالا آمدن سرور تازه (حتی بدون Volume مثل Render Free):
+    - include_messages=False → بازیابی سریع فقط تنظیمات/سشن/رمز (زیر ۱ ثانیه برای باز شدن فوری پورت)
+    - include_messages=True  → بازیابی تنظیمات + کل پیام‌های MySQL سایت"""
     global _HYDRATED_FROM_CLOUD
     cfg = current_pub_cfg()
     if not publisher.publish_enabled(cfg):
@@ -177,25 +178,26 @@ def auto_hydrate_from_cloud(force: bool = False) -> dict:
     s = store.get_settings()
     has_sess = bool(s.get("tg_session") or TG_SESSION_ENV)
     local_total = store.total_count()
-    if not force and has_sess and local_total > 0:
+    if not force and has_sess and (not include_messages or local_total > 0):
         return {"ok": True, "skipped": True, "reason": "local state present"}
     restored_settings = False
     restored_messages = 0
     try:
-        st_res = publisher.load_cloud_state(cfg)
-        if st_res.get("found") and isinstance(st_res.get("state"), dict):
-            cloud_state = st_res["state"]
-            cs = cloud_state.get("settings") or {}
-            renv = cloud_state.get("runtime_env") or {}
-            merged = dict(cs)
-            if renv:
-                merged["runtime_env"] = renv
-            if st_res.get("updated_at"):
-                merged["last_cloud_backup"] = str(st_res["updated_at"])
-            store.save_settings(merged)
-            apply_network_settings()
-            restored_settings = True
-        if force or local_total == 0:
+        if force or not has_sess:
+            st_res = publisher.load_cloud_state(cfg)
+            if st_res.get("found") and isinstance(st_res.get("state"), dict):
+                cloud_state = st_res["state"]
+                cs = cloud_state.get("settings") or {}
+                renv = cloud_state.get("runtime_env") or {}
+                merged = dict(cs)
+                if renv:
+                    merged["runtime_env"] = renv
+                if st_res.get("updated_at"):
+                    merged["last_cloud_backup"] = str(st_res["updated_at"])
+                store.save_settings(merged)
+                apply_network_settings()
+                restored_settings = True
+        if include_messages and (force or local_total == 0):
             msgs = publisher.fetch_cloud_messages(cfg, limit=5000)
             by_ch = {}
             for m in msgs:
@@ -209,12 +211,12 @@ def auto_hydrate_from_cloud(force: bool = False) -> dict:
             cur_s = store.get_settings()
             if by_ch and (not cur_s.get("channels") or cur_s.get("channels") == ["telegram"]):
                 store.save_settings({"channels": sorted(by_ch.keys())})
-        _HYDRATED_FROM_CLOUD = restored_settings or restored_messages > 0
-        print(f"[hydrate] cloud restore OK: settings={restored_settings}, messages={restored_messages}",
-              flush=True)
+        if restored_settings or restored_messages > 0:
+            _HYDRATED_FROM_CLOUD = True
+        _log("hydrate", f"cloud restore OK: settings={restored_settings}, messages={restored_messages}", "ok")
         return {"ok": True, "settings": restored_settings, "messages": restored_messages}
     except Exception as e:
-        print(f"[hydrate] cloud restore failed: {str(e)[:160]}", flush=True)
+        _log("hydrate", f"cloud restore failed: {str(e)[:160]}", "err")
         return {"ok": False, "error": str(e)[:200]}
 
 
@@ -471,7 +473,10 @@ _worker_lock_fh = None
 
 
 def _worker_loop():
-    """حلقه پس‌زمینه: هر refresh_interval ثانیه همه کانال‌ها را چک می‌کند."""
+    """حلقه پس‌زمینه: ابتدا در صورت خالی بودن SQLite پیام‌ها را از سایت بازیابی می‌کند،
+    سپس هر refresh_interval ثانیه همه کانال‌ها را چک می‌کند."""
+    if os.environ.get("AUTO_HYDRATE", "1") != "0" and store.total_count() == 0:
+        auto_hydrate_from_cloud(force=False, include_messages=True)
     _log("worker", "حلقه خودکار دریافت پیام‌ها فعال شد", "ok")
     while True:
         s = store.get_settings()
@@ -508,12 +513,15 @@ def _start_worker():
         print("[worker] another instance holds the lock; skipping", flush=True)
 
 
-# بازیابی خودکار از دیتابیس سایت در صورت راه‌اندازی روی سرور Railway تازه (پیش از شروع ورکر)
+# بازیابی سریع تنظیمات/سشن (زیر ۱ ثانیه) برای بالا آمدن فوری سرور روی Render/PaaS؛
+# پیام‌های SQLite داخل ترد پس‌زمینه پیش از اولین دریافت بازیابی می‌شوند.
 if os.environ.get("AUTO_HYDRATE", "1") != "0":
-    auto_hydrate_from_cloud(force=False)
+    auto_hydrate_from_cloud(force=False, include_messages=False)
 
 if os.environ.get("WORKER_ENABLED", "1") != "0":
     _start_worker()
+elif os.environ.get("AUTO_HYDRATE", "1") != "0" and store.total_count() == 0:
+    threading.Thread(target=auto_hydrate_from_cloud, kwargs={"force": False, "include_messages": True}, daemon=True).start()
 
 
 # ---------- احراز هویت ادمین ----------
