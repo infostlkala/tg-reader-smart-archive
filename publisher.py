@@ -94,16 +94,29 @@ def load_cloud_state(cfg: dict | None = None, key: str = "default") -> dict:
     return _post_json(cfg, {"action": "load_state", "key": key}, timeout=35, retries=2)
 
 
-def fetch_cloud_messages(cfg: dict | None = None, channel: str = "", limit: int = 5000) -> list:
-    """دریافت پیام‌های ثبت‌شده در MySQL سایت برای پر کردن فوری SQLite روی سرور جدید."""
+def fetch_cloud_messages(cfg: dict | None = None, channel: str = "", limit: int = 5000, page_size: int = 500) -> list:
+    """دریافت صفحه‌بندی‌شده پیام‌های MySQL سایت (دسته‌های کوچک ۵۰۰تایی با gzip)
+    تا روی شبکه‌های بین‌المللی (مثل Render به هاست ایران) سریع و بدون تایم‌اوت باشد."""
     cfg = cfg or publish_config()
     if not publish_enabled(cfg):
         raise RuntimeError("PUBLISH_ENDPOINT_URL/PUBLISH_SECRET ست نشده است.")
-    payload = {"action": "export_messages", "limit": int(limit)}
-    if channel:
-        payload["channel"] = channel
-    res = _post_json(cfg, payload, timeout=60, retries=2)
-    return res.get("messages") or []
+    all_msgs = []
+    offset = 0
+    step = max(50, min(1000, int(page_size)))
+    while len(all_msgs) < int(limit):
+        want = min(step, int(limit) - len(all_msgs))
+        payload = {"action": "export_messages", "limit": want, "offset": offset}
+        if channel:
+            payload["channel"] = channel
+        res = _post_json(cfg, payload, timeout=35, retries=2)
+        batch = res.get("messages") or []
+        if not batch:
+            break
+        all_msgs.extend(batch)
+        if len(batch) < want:
+            break
+        offset += len(batch)
+    return all_msgs
 
 
 def publish_enabled(cfg: dict | None = None) -> bool:
@@ -297,7 +310,7 @@ def _post_with_curl(cfg: dict, body: bytes, timeout: int = 35) -> dict:
         with os.fdopen(fd, "wb") as f:
             f.write(body)
         cmd = [
-            curl, "-sk", "--connect-timeout", "15", "-m", str(timeout),
+            curl, "-sk", "--compressed", "--connect-timeout", "15", "-m", str(timeout),
             "-X", "POST", cfg["endpoint_url"],
             "-H", "X-Auth-Secret: " + cfg["secret"],
             "-H", "Content-Type: application/json; charset=utf-8",

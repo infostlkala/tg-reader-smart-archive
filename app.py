@@ -199,21 +199,35 @@ def auto_hydrate_from_cloud(force: bool = False, include_messages: bool = True) 
                 apply_network_settings()
                 restored_settings = True
         if include_messages and (force or local_total == 0):
-            msgs = publisher.fetch_cloud_messages(cfg, limit=5000)
-            by_ch = {}
-            for m in msgs:
-                ch = (m.get("channel") or "").strip()
-                if ch:
-                    by_ch.setdefault(ch, []).append(m)
-            for ch, ch_msgs in by_ch.items():
-                store.upsert_messages(ch, ch_msgs)
-                restored_messages += len(ch_msgs)
-            del msgs, by_ch
-            gc.collect()
+            _log("hydrate", "در حال بازیابی صفحه‌بندی‌شده پیام‌ها از دیتابیس سایت...", "info")
+            channels_seen = set()
+            offset = 0
+            page_size = 500
+            while restored_messages < 5000:
+                batch = publisher._post_json(
+                    cfg, {"action": "export_messages", "limit": page_size, "offset": offset},
+                    timeout=35, retries=2
+                ).get("messages") or []
+                if not batch:
+                    break
+                by_ch = {}
+                for m in batch:
+                    ch = (m.get("channel") or "").strip()
+                    if ch:
+                        by_ch.setdefault(ch, []).append(m)
+                        channels_seen.add(ch)
+                for ch, ch_msgs in by_ch.items():
+                    store.upsert_messages(ch, ch_msgs)
+                    restored_messages += len(ch_msgs)
+                del batch, by_ch
+                gc.collect()
+                if len(channels_seen) == 0 or restored_messages < offset + page_size:
+                    break
+                offset += page_size
             # اگر کانال‌ها هنوز روی پیش‌فرض telegram مانده‌اند، از کانال‌های دیتابیس پر کن
             cur_s = store.get_settings()
-            if by_ch and (not cur_s.get("channels") or cur_s.get("channels") == ["telegram"]):
-                store.save_settings({"channels": sorted(by_ch.keys())})
+            if channels_seen and (not cur_s.get("channels") or cur_s.get("channels") == ["telegram"]):
+                store.save_settings({"channels": sorted(channels_seen)})
         if restored_settings or restored_messages > 0:
             _HYDRATED_FROM_CLOUD = True
         _log("hydrate", f"cloud restore OK: settings={restored_settings}, messages={restored_messages}", "ok")
