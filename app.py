@@ -530,6 +530,11 @@ def _worker_loop():
     time.sleep(5)  # فرصت کوتاه تا سرور HTTP کاملاً تثبیت شود
     _log("worker", f"حلقه خودکار دریافت پیام‌ها فعال شد (pid={os.getpid()}, batch={WORKER_BATCH_LIMIT})", "ok")
     while True:
+        # اگر بازیابی ابری هنگام بالا آمدن به دلیل تغییر IP/DNS یا قطعی موقت ناموفق بوده، خودکار مجدداً تلاش کن
+        if os.environ.get("AUTO_HYDRATE", "1") != "0" and (not _HYDRATED_FROM_CLOUD or store.total_count() == 0):
+            s_chk = store.get_settings()
+            if not (s_chk.get("tg_session") or TG_SESSION_ENV) or store.total_count() == 0:
+                auto_hydrate_from_cloud(force=False, include_messages=True)
         s = store.get_settings()
         had_full_batch = False
         if s.get("live_listen", True) and not is_locally_paused():
