@@ -416,7 +416,8 @@ def _clean_local_archive_for_msg(msg: dict, media_root: str) -> dict | None:
 
 def do_fetch(channel: str, full_history: bool = False,
              offset_id: int = 0, fetch_limit: int | None = None,
-             auto_group: bool = True) -> dict:
+             auto_group: bool = True, cancel_check=None,
+             progress_cb=None) -> dict:
     """یک بار دریافت پیام‌های جدید یک کانال و ذخیره (افزایشی، بر اساس min_id).
     full_history=True → از اول کانال (min_id=0) دریافت می‌شود.
     اگر انتشار (endpoint/FTP) تنظیم شده باشد، هر پیام به cPanel منتشر می‌شود و
@@ -443,16 +444,30 @@ def do_fetch(channel: str, full_history: bool = False,
                 limit=fetch_limit or s.get("history_limit", 100),
                 min_id=0 if (full_history or offset_id) else (store.latest_id(channel) or 0),
                 media_root=media_root,
-                offset_id=offset_id)
+                offset_id=offset_id,
+                cancel_check=cancel_check,
+                progress_cb=progress_cb)
             if not res.get("ok"):
                 return {"ok": False, "new": 0, "error": res.get("error", "خطای ناشناخته")}
-            msgs = [enrich_message(m, channel) for m in res["messages"]]
-            for m in msgs:
+            cancelled = bool(res.get("cancelled"))
+            msgs = []
+            for m in res["messages"]:
+                if cancel_check and cancel_check():
+                    cancelled = True
+                    break
+                m = enrich_message(m, channel)
                 _clean_local_archive_for_msg(m, media_root)
-            store.upsert_messages(channel, msgs)
+                msgs.append(m)
+            if msgs:
+                store.upsert_messages(channel, msgs)
             published, ftp_errors = 0, 0
-            if do_publish and msgs:
-                for m in msgs:
+            if do_publish and msgs and not cancelled:
+                for idx, m in enumerate(msgs, 1):
+                    if cancel_check and cancel_check():
+                        cancelled = True
+                        break
+                    if progress_cb:
+                        progress_cb(idx, len(msgs), f"انتشار پیام #{m.get('id')}")
                     try:
                         pr = publisher.publish_message(m, pub_cfg, media_root=media_root, channel=channel)
                         if pr.get("ok"):
@@ -462,11 +477,14 @@ def do_fetch(channel: str, full_history: bool = False,
                     except Exception as pe:
                         print(f"[publish] @{channel}#{m.get('id')}: {pe}", flush=True)
                 store.upsert_messages(channel, msgs)  # مسیر/URL نهایی رسانه به‌صورت دسته‌ای ذخیره شود
-            grouped_cnt = _auto_group_new(channel, msgs) if auto_group else 0
-            out = {"ok": True, "new": len(msgs), "title": res.get("title", ""),
+            grouped_cnt = _auto_group_new(channel, msgs) if (auto_group and msgs and not cancelled) else 0
+            out = {"ok": not cancelled, "cancelled": cancelled,
+                   "new": len(msgs), "title": res.get("title", ""),
                    "downloaded": sum(1 for m in msgs if m.get("media_path")),
                    "published": published, "ftp_errors": ftp_errors,
                    "grouped": grouped_cnt}
+            if cancelled:
+                out["error"] = f"دریافت متوقف شد ({len(msgs)} پیام ذخیره، {published} منتشر)."
             del msgs
             gc.collect()
             return out
@@ -474,18 +492,30 @@ def do_fetch(channel: str, full_history: bool = False,
             msgs = scraper.fetch_new(channel,
                                      max_pages=s.get("web_max_pages", 5),
                                      min_id=0 if full_history else (store.latest_id(channel) or 0))
-            msgs = [enrich_message(m, channel) for m in msgs]
-            store.upsert_messages(channel, msgs)
+            cancelled = bool(cancel_check and cancel_check())
+            if not cancelled:
+                msgs = [enrich_message(m, channel) for m in msgs]
+                store.upsert_messages(channel, msgs)
             published = 0
-            if do_publish and msgs:
-                for m in msgs:
+            if do_publish and msgs and not cancelled:
+                for idx, m in enumerate(msgs, 1):
+                    if cancel_check and cancel_check():
+                        cancelled = True
+                        break
+                    if progress_cb:
+                        progress_cb(idx, len(msgs), f"انتشار پیام #{m.get('id')}")
                     try:
                         if publisher.publish_message(m, pub_cfg, media_root=media_root, channel=channel).get("ok"):
                             published += 1
                     except Exception as pe:
                         print(f"[publish] @{channel}#{m.get('id')}: {pe}", flush=True)
                 store.upsert_messages(channel, msgs)
-            return {"ok": True, "new": len(msgs), "downloaded": 0, "published": published}
+            out = {"ok": not cancelled, "cancelled": cancelled,
+                   "new": len(msgs) if not cancelled else 0,
+                   "downloaded": 0, "published": published}
+            if cancelled:
+                out["error"] = f"دریافت متوقف شد ({published} پیام منتشر شد)."
+            return out
     except Exception as e:
         return {"ok": False, "new": 0, "error": str(e)}
 
@@ -969,23 +999,19 @@ def admin_channel_add():
 
     started_fetch = False
     if fetch_now:
-        global _job_state
-        with _job_lock:
-            if not _job_state.get("running"):
-                _job_state = {"running": True, "channel": ch + " (initial-fetch)",
-                              "result": None, "started": time.time(),
-                              "done": 0, "total": 0, "detail": f"دریافت اولیه @{ch}"}
-                started_fetch = True
-        if started_fetch:
+        jid = _job_try_start(ch + " (initial-fetch)", detail=f"دریافت اولیه @{ch}")
+        if jid:
+            started_fetch = True
             def _init_fetch():
-                global _job_state
                 try:
-                    res = do_fetch(ch, fetch_limit=WORKER_BATCH_LIMIT)
+                    res = do_fetch(
+                        ch, fetch_limit=WORKER_BATCH_LIMIT,
+                        cancel_check=lambda: _job_cancelled(jid),
+                        progress_cb=lambda d, t, msg="": _job_progress(d, t, msg, jid=jid),
+                    )
                 except Exception as e:
                     res = {"ok": False, "new": 0, "error": str(e)}
-                with _job_lock:
-                    _job_state = {"running": False, "channel": ch, "started": 0,
-                                  "done": 0, "total": 0, "detail": "", "result": res}
+                _job_finish(jid, ch, res)
             threading.Thread(target=_init_fetch, daemon=True).start()
 
     if is_json:
@@ -1021,32 +1047,77 @@ def admin_channel_remove():
     return redirect(url_for("admin"))
 
 
-# ---------- وضعیت کار دریافت پس‌زمینه (دریافت دستی به‌صورت async) ----------
+# ---------- وضعیت کار دریافت پس‌زمینه (دریافت دستی به‌صورت async + امکان لغو و توقف) ----------
 _job_lock = threading.Lock()
-_job_state = {"running": False, "channel": "", "result": None, "started": 0.0,
+_job_cancel_event = threading.Event()
+_job_seq = 0
+_job_state = {"running": False, "cancelling": False, "job_id": 0,
+              "channel": "", "result": None, "started": 0.0,
               "done": 0, "total": 0, "detail": ""}
 
 
-def _job_progress(done: int, total: int, detail: str = ""):
+def _job_try_start(label: str, detail: str = "") -> int:
+    """شروع اتمیک یک کار پس‌زمینه؛ اگر کاری در حال اجرا باشد 0 برمی‌گرداند."""
+    global _job_state, _job_seq
     with _job_lock:
         if _job_state.get("running"):
+            return 0
+        _job_seq += 1
+        _job_cancel_event.clear()
+        _job_state = {
+            "running": True, "cancelling": False, "job_id": _job_seq,
+            "channel": label, "result": None, "started": time.time(),
+            "done": 0, "total": 0, "detail": detail,
+        }
+        return _job_seq
+
+
+def _job_cancelled(jid: int | None = None) -> bool:
+    """بررسی اینکه آیا دستور توقف برای کار جاری صادر شده است یا نه."""
+    if _job_cancel_event.is_set():
+        return True
+    if jid is not None:
+        with _job_lock:
+            if _job_seq != jid:
+                return True
+    return False
+
+
+def _job_finish(jid: int, channel: str, res: dict):
+    """ثبت پایان کار؛ اگر کار قبلاً لغو اجباری شده باشد از بازنویسی وضعیت جدید جلوگیری می‌کند."""
+    global _job_state
+    with _job_lock:
+        if jid and _job_state.get("job_id") != jid:
+            return
+        _job_state = {
+            "running": False, "cancelling": False, "job_id": jid,
+            "channel": channel, "started": 0, "done": 0, "total": 0,
+            "detail": "", "result": res,
+        }
+
+
+def _job_progress(done: int, total: int, detail: str = "", jid: int | None = None):
+    with _job_lock:
+        if _job_state.get("running") and (jid is None or _job_state.get("job_id") == jid):
             _job_state["done"] = int(done)
             _job_state["total"] = int(total)
-            _job_state["detail"] = str(detail)[:140]
+            if not _job_state.get("cancelling"):
+                _job_state["detail"] = str(detail)[:140]
 
 
-def _run_fetch_job(channel: str, full_history: bool = False):
+def _run_fetch_job(jid: int, channel: str, full_history: bool = False):
     """اجرای دریافت در thread جدا؛ نتیجه در _job_state ذخیره می‌شود.
     دلیل: دریافت تاریخچه + دانلود رسانه + انتشار FTP ممکن است دقیقه‌ها طول
     بکشد و درون درخواست HTTP باعث timeout گنجورکورن می‌شود."""
-    global _job_state
     try:
-        res = do_fetch(channel, full_history=full_history)
+        res = do_fetch(
+            channel, full_history=full_history,
+            cancel_check=lambda: _job_cancelled(jid),
+            progress_cb=lambda d, t, msg="": _job_progress(d, t, msg, jid=jid),
+        )
     except Exception as e:
         res = {"ok": False, "new": 0, "error": str(e)}
-    with _job_lock:
-        _job_state = {"running": False, "channel": channel,
-                      "result": res, "started": _job_state.get("started", 0.0)}
+    _job_finish(jid, channel, res)
 
 
 @app.route("/admin/fetch", methods=["POST"])
@@ -1054,16 +1125,13 @@ def admin_fetch():
     r = require_admin()
     if r:
         return r
-    global _job_state
     channel = request.form.get("channel", "").strip().lstrip("@")
     full = request.form.get("full") == "1"
-    with _job_lock:
-        if _job_state.get("running"):
-            return redirect(url_for("admin", result="fetch_err=یک دریافت در حال اجراست؛ کمی صبر کنید."))
-        _job_state = {"running": True, "channel": channel, "result": None,
-                      "started": time.time()}
-    threading.Thread(target=_run_fetch_job, args=(channel, full), daemon=True).start()
-    flash(f"دریافت @{channel} در پس‌زمینه شروع شد؛ نتیجه را از دکمه «وضعیت کار» ببینید.")
+    jid = _job_try_start(channel + (" (full-history)" if full else ""), detail=f"دریافت @{channel}")
+    if not jid:
+        return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ می‌توانید آن را متوقف کنید یا کمی صبر کنید."))
+    threading.Thread(target=_run_fetch_job, args=(jid, channel, full), daemon=True).start()
+    flash(f"دریافت @{channel} در پس‌زمینه شروع شد؛ نتیجه را از بخش «وضعیت کار پس‌زمینه» ببینید.")
     return redirect(url_for("admin"))
 
 
@@ -1074,24 +1142,17 @@ def admin_republish():
     r = require_admin()
     if r:
         return r
-    global _job_state
     channel = (request.form.get("channel") or _default_channel()).strip().lstrip("@")
     raw_limit = int(request.form.get("limit", 500) or 0)
     limit = 10**9 if raw_limit <= 0 else min(raw_limit, 5000)
-    with _job_lock:
-        if _job_state.get("running"):
-            return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ کمی صبر کنید."))
-        _job_state = {"running": True, "channel": channel + " (republish)",
-                      "result": None, "started": time.time()}
+    jid = _job_try_start(channel + " (republish)", detail=f"آماده‌سازی انتشار @{channel}")
+    if not jid:
+        return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ می‌توانید آن را متوقف کنید یا کمی صبر کنید."))
 
     def job():
-        global _job_state
         pub_cfg = current_pub_cfg()
         if not publisher.publish_enabled(pub_cfg):
-            with _job_lock:
-                _job_state = {"running": False,
-                              "channel": channel, "started": 0,
-                              "result": {"ok": False, "error": "PUBLISH_ENDPOINT_URL/PUBLISH_SECRET ست نشده است."}}
+            _job_finish(jid, channel, {"ok": False, "error": "PUBLISH_ENDPOINT_URL/PUBLISH_SECRET ست نشده است."})
             return
         msgs = store.get_messages(channel, limit)
         ok, fail, ai_ok = 0, 0, 0
@@ -1099,7 +1160,11 @@ def admin_republish():
         has_ai = ai_ready()
         updated = []
         payloads = []
+        cancelled = False
         for m in msgs:
+            if _job_cancelled(jid):
+                cancelled = True
+                break
             # اصلاح URLهای دارای فاصله یا حروف غیرانگلیسی پیش از ارسال
             if m.get("media_path") and pub_cfg.get("media_base_url"):
                 enc_url = publisher.encode_media_url(pub_cfg["media_base_url"], m["media_path"])
@@ -1119,21 +1184,33 @@ def admin_republish():
         if updated:
             store.upsert_messages(channel, updated)
         # ارسال دسته‌ای در بسته‌های ۳۰تایی (با fallback خودکار به ارسال تکی در publisher)
-        for i in range(0, len(payloads), 30):
-            chunk = payloads[i:i + 30]
-            _job_progress(i, len(payloads), f"ارسال دسته {i // 30 + 1}")
-            try:
-                res = publisher.post_metadata_batch(chunk, pub_cfg, chunk_size=30)
-                ok += int(res.get("stored") or len(chunk))
-            except Exception as pe:
-                fail += len(chunk)
-                _log("republish", f"@{channel} chunk {i}: {pe}", "err")
-        _job_progress(len(payloads), len(payloads), "کامل شد")
+        if not cancelled:
+            for i in range(0, len(payloads), 30):
+                if _job_cancelled(jid):
+                    cancelled = True
+                    break
+                chunk = payloads[i:i + 30]
+                _job_progress(i, len(payloads), f"ارسال دسته {i // 30 + 1}", jid=jid)
+                try:
+                    res = publisher.post_metadata_batch(chunk, pub_cfg, chunk_size=30)
+                    ok += int(res.get("stored") or len(chunk))
+                except Exception as pe:
+                    fail += len(chunk)
+                    _log("republish", f"@{channel} chunk {i}: {pe}", "err")
+        if cancelled:
+            _log("republish", f"@{channel}: متوقف شد توسط مدیر (published={ok} fail={fail})", "warn")
+            _job_finish(jid, channel, {
+                "ok": False, "cancelled": True, "new": len(msgs),
+                "published": ok, "ftp_errors": fail, "ai_generated": ai_ok,
+                "error": f"انتشار مجدد متوقف شد ({ok} پیام پیش از توقف همگام‌سازی شد).",
+            })
+            return
+        _job_progress(len(payloads), len(payloads), "کامل شد", jid=jid)
         _log("republish", f"@{channel}: published={ok} fail={fail} ai={ai_ok}", "ok" if fail == 0 else "warn")
-        with _job_lock:
-            _job_state = {"running": False, "channel": channel, "started": 0,
-                          "result": {"ok": fail == 0 or ok > 0, "new": len(msgs), "published": ok,
-                                     "ftp_errors": fail, "ai_generated": ai_ok}}
+        _job_finish(jid, channel, {
+            "ok": fail == 0 or ok > 0, "new": len(msgs), "published": ok,
+            "ftp_errors": fail, "ai_generated": ai_ok,
+        })
 
     threading.Thread(target=job, daemon=True).start()
     flash(f"انتشار مجدد {'کل' if raw_limit <= 0 else raw_limit} پیام @{channel} شروع شد؛ نتیجه را از «وضعیت کار» ببینید.")
@@ -1190,11 +1267,49 @@ def admin_job_status():
         done = int(st.get("done") or 0)
         total = int(st.get("total") or 0)
         pct = round((done / total) * 100, 1) if total > 0 else min(round((elapsed / 300) * 100, 1), 95)
-        return jsonify({"running": True, "channel": st.get("channel"),
+        return jsonify({"running": True, "cancelling": bool(st.get("cancelling")),
+                        "job_id": st.get("job_id") or 0,
+                        "channel": st.get("channel"),
                         "elapsed": elapsed, "done": done, "total": total,
                         "percent": pct, "detail": st.get("detail") or ""})
-    return jsonify({"running": False, "channel": st.get("channel"),
+    return jsonify({"running": False, "cancelling": False,
+                    "job_id": st.get("job_id") or 0,
+                    "channel": st.get("channel"),
                     "result": st.get("result")})
+
+
+@app.route("/admin/job-cancel", methods=["POST"])
+def admin_job_cancel():
+    """توقف ایمن (نرم) یا لغو اجباری کار در حال اجرا در پس‌زمینه."""
+    r = require_admin()
+    if r:
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    data = request.get_json(silent=True) or request.form or {}
+    force = str(data.get("force", "0")).lower() in ("1", "true", "yes", "on")
+    global _job_state, _job_seq
+    with _job_lock:
+        if not _job_state.get("running"):
+            return jsonify({"ok": True, "already_stopped": True,
+                            "message": "در حال حاضر هیچ کاری در حال اجرا نیست."})
+        ch = _job_state.get("channel") or ""
+        _job_cancel_event.set()
+        if force:
+            _job_seq += 1
+            _job_state = {
+                "running": False, "cancelling": False, "job_id": _job_seq,
+                "channel": ch, "started": 0, "done": 0, "total": 0,
+                "detail": "",
+                "result": {"ok": False, "cancelled": True,
+                           "error": "عملیات با دستور مدیر لغو اجباری شد."},
+            }
+            _log("job", f"لغو اجباری کار پس‌زمینه: {ch}", "warn")
+            return jsonify({"ok": True, "forced": True, "channel": ch,
+                            "message": f"کار «{ch}» لغو اجباری شد و صف آزاد شد."})
+        _job_state["cancelling"] = True
+        _job_state["detail"] = "در حال توقف ایمن پس از اتمام مرحله جاری..."
+    _log("job", f"درخواست توقف کار پس‌زمینه ارسال شد: {ch}", "warn")
+    return jsonify({"ok": True, "forced": False, "channel": ch,
+                    "message": f"درخواست توقف «{ch}» ارسال شد؛ به‌محض پایان مورد جاری متوقف می‌شود."})
 
 
 @app.route("/admin/storage-debug")
@@ -1313,17 +1428,13 @@ def admin_harvest():
     r = require_admin()
     if r:
         return r
-    global _job_state
     channel = (request.form.get("channel") or _default_channel()).strip().lstrip("@")
     target = min(int(request.form.get("target", HARVEST_TARGET) or HARVEST_TARGET), 300)
-    with _job_lock:
-        if _job_state.get("running"):
-            return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ کمی صبر کنید."))
-        _job_state = {"running": True, "channel": channel + " (harvest)",
-                      "result": None, "started": time.time()}
+    jid = _job_try_start(channel + " (harvest)", detail=f"برداشت تاریخچه @{channel} (هدف {target} محصول)")
+    if not jid:
+        return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ می‌توانید آن را متوقف کنید یا کمی صبر کنید."))
 
     def job():
-        global _job_state
         s = store.get_settings()
         try:
             api_id = int(API_ID_ENV or s.get("api_id", "") or 0)
@@ -1335,17 +1446,29 @@ def admin_harvest():
             # برداشت از قدیمی‌ترین پیامِ موجود در store به سمت قدیمی‌تر
             offset = store.oldest_id(channel) or 0
             rounds = 0
+            cancelled = False
             while total_products < target and rounds < 40:
+                if _job_cancelled(jid):
+                    cancelled = True
+                    break
                 rounds += 1
+                _job_progress(total_products, target, f"دور {rounds} — {total_products}/{target} محصول", jid=jid)
                 print(f"[harvest] round {rounds}: products={total_products}/{target} "
                       f"offset={offset}", flush=True)
                 prev_count = store.count(channel)
-                res = do_fetch(channel, offset_id=offset, fetch_limit=60, auto_group=False)
+                res = do_fetch(channel, offset_id=offset, fetch_limit=60, auto_group=False,
+                               cancel_check=lambda: _job_cancelled(jid))
+                if res.get("cancelled") or _job_cancelled(jid):
+                    cancelled = True
+                    break
                 if not res.get("ok"):
                     raise RuntimeError(res.get("error", "fetch خطا"))
                 # گروه‌بندی فقط خوشه‌های جدید/بی‌گروه (بدون پردازش مجدد همه محصولات قبلی)
-                _group_products_job(channel, only_ungrouped=True)
+                _group_products_job(channel, only_ungrouped=True, cancel_check=lambda: _job_cancelled(jid))
                 total_products = store.product_count(channel)
+                if _job_cancelled(jid):
+                    cancelled = True
+                    break
                 new_count = store.count(channel)
                 new_oldest = store.oldest_id(channel) or 0
                 if new_count == prev_count or (offset != 0 and new_oldest >= offset):
@@ -1354,14 +1477,20 @@ def admin_harvest():
                           flush=True)
                     break
                 offset = new_oldest
-            with _job_lock:
-                _job_state = {"running": False, "channel": channel, "started": 0,
-                              "result": {"ok": True, "products": total_products,
-                                         "target": target, "rounds": rounds}}
+            if cancelled:
+                _log("harvest", f"@{channel}: متوقف شد در دور {rounds} ({total_products}/{target} محصول)", "warn")
+                _job_finish(jid, channel, {
+                    "ok": False, "cancelled": True, "products": total_products,
+                    "target": target, "rounds": rounds,
+                    "error": f"برداشت تاریخچه متوقف شد ({total_products}/{target} محصول در {rounds} دور).",
+                })
+                return
+            _job_finish(jid, channel, {
+                "ok": True, "products": total_products,
+                "target": target, "rounds": rounds,
+            })
         except Exception as he:
-            with _job_lock:
-                _job_state = {"running": False, "channel": channel, "started": 0,
-                              "result": {"ok": False, "error": str(he)[:250]}}
+            _job_finish(jid, channel, {"ok": False, "error": str(he)[:250]})
 
     threading.Thread(target=job, daemon=True).start()
     flash(f"برداشت تاریخچه تا {target} محصول شروع شد؛ پیشرفت را از «وضعیت کار» ببینید.")
@@ -1431,33 +1560,34 @@ def admin_repair_media():
     r = require_admin()
     if r:
         return r
-    global _job_state
     channel = (request.form.get("channel") or _default_channel()).strip().lstrip("@")
     limit = min(int(request.form.get("limit", 100) or 100), 500)
-    with _job_lock:
-        if _job_state.get("running"):
-            return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ کمی صبر کنید."))
-        _job_state = {"running": True, "channel": channel + " (repair-media)",
-                      "result": None, "started": time.time()}
+    jid = _job_try_start(channel + " (repair-media)", detail=f"بررسی لینک‌های 404 در @{channel}")
+    if not jid:
+        return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ می‌توانید آن را متوقف کنید یا کمی صبر کنید."))
 
     def job():
-        global _job_state
         s = store.get_settings()
         pub_cfg = current_pub_cfg()
         do_pub = publisher.publish_enabled(pub_cfg) and bool(pub_cfg["ftp_host"])
         if not do_pub:
-            with _job_lock:
-                _job_state = {"running": False, "channel": channel, "started": 0,
-                              "result": {"ok": False, "error": "FTP/endpoint ست نشده است."}}
+            _job_finish(jid, channel, {"ok": False, "error": "FTP/endpoint ست نشده است."})
             return
         need = []
         hdrs = {"User-Agent": publisher.BROWSER_UA, "Accept": "*/*",
                 "Referer": pub_cfg.get("media_base_url") or "https://stlkala.com/"}
-        for m in store.get_messages(channel, 10**9):
+        all_msgs = store.get_messages(channel, 10**9)
+        for scan_i, m in enumerate(all_msgs, 1):
+            if _job_cancelled(jid):
+                _job_finish(jid, channel, {"ok": False, "cancelled": True, "recovered": 0, "failed": 0,
+                                           "error": "بازیابی رسانه در مرحله اسکن متوقف شد."})
+                return
             if len(need) >= limit:
                 break
             if not m.get("has_media") or m.get("media_skipped"):
                 continue
+            if scan_i % 20 == 0:
+                _job_progress(scan_i, len(all_msgs), f"اسکن لینک‌ها ({len(need)} مورد گم‌شده)", jid=jid)
             url = m.get("media_url") or ""
             if not url:
                 need.append(m)
@@ -1472,32 +1602,36 @@ def admin_repair_media():
             if missing:
                 need.append(m)
         if not need:
-            with _job_lock:
-                _job_state = {"running": False, "channel": channel, "started": 0,
-                              "result": {"ok": True, "recovered": 0, "failed": 0}}
+            _job_finish(jid, channel, {"ok": True, "recovered": 0, "failed": 0})
             return
         api_id = int(API_ID_ENV or s.get("api_id", "") or 0)
         api_hash = API_HASH_ENV or s.get("api_hash", "")
         sess = TG_SESSION_ENV or s.get("tg_session", "")
         if not (api_id and api_hash and sess):
-            with _job_lock:
-                _job_state = {"running": False, "channel": channel, "started": 0,
-                              "result": {"ok": False, "error": "سشن تلگرام ست نشده است."}}
+            _job_finish(jid, channel, {"ok": False, "error": "سشن تلگرام ست نشده است."})
             return
         import tempfile
         import shutil
         tmp_root = tempfile.mkdtemp(prefix="tg-repair-")
         ids = [int(m["id"]) for m in need]
         print(f"[repair] @{channel}: re-fetching {len(ids)} missing media messages", flush=True)
-        res = tg_client.fetch_messages(api_id, api_hash, sess, channel,
-                                       limit=0, min_id=0, media_root=tmp_root,
-                                       only_ids=ids)
+        res = tg_client.fetch_messages(
+            api_id, api_hash, sess, channel,
+            limit=0, min_id=0, media_root=tmp_root, only_ids=ids,
+            cancel_check=lambda: _job_cancelled(jid),
+            progress_cb=lambda d, t, msg="": _job_progress(d, t, msg, jid=jid),
+        )
         recovered, failed = 0, 0
+        cancelled = bool(res.get("cancelled"))
         updated = []
         try:
             if res.get("ok"):
                 old_by_id = {str(m["id"]): m for m in need}
-                for fresh in res["messages"]:
+                for idx, fresh in enumerate(res["messages"], 1):
+                    if _job_cancelled(jid):
+                        cancelled = True
+                        break
+                    _job_progress(idx, len(res["messages"]), f"آپلود مجدد #{fresh.get('id')}", jid=jid)
                     old = old_by_id.get(str(fresh["id"]))
                     if not old or not fresh.get("media_path"):
                         continue
@@ -1522,10 +1656,14 @@ def admin_repair_media():
                 print(f"[repair] @{channel}: fetch error {res.get('error')}", flush=True)
         finally:
             shutil.rmtree(tmp_root, ignore_errors=True)
-        with _job_lock:
-            _job_state = {"running": False, "channel": channel, "started": 0,
-                          "result": {"ok": True, "recovered": recovered,
-                                     "failed": failed}}
+        if cancelled:
+            _log("repair", f"@{channel}: متوقف شد (recovered={recovered}, failed={failed})", "warn")
+            _job_finish(jid, channel, {
+                "ok": False, "cancelled": True, "recovered": recovered, "failed": failed,
+                "error": f"بازیابی رسانه متوقف شد ({recovered} فایل پیش از توقف بازیابی شد).",
+            })
+            return
+        _job_finish(jid, channel, {"ok": True, "recovered": recovered, "failed": failed})
 
     threading.Thread(target=job, daemon=True).start()
     flash(f"بازیابی رسانه‌های گم‌شده @{channel} شروع شد؛ نتیجه را از «وضعیت کار» ببینید.")
@@ -1540,34 +1678,41 @@ def admin_group_products():
     r = require_admin()
     if r:
         return r
-    global _job_state
     channel = (request.form.get("channel") or _default_channel()).strip().lstrip("@")
     only_ungrouped = request.form.get("only_ungrouped") == "1"
-    with _job_lock:
-        if _job_state.get("running"):
-            return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ کمی صبر کنید."))
-        _job_state = {"running": True, "channel": channel + " (group-products)",
-                      "result": None, "started": time.time()}
+    jid = _job_try_start(channel + " (group-products)", detail=f"گروه‌بندی محصولات @{channel}")
+    if not jid:
+        return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ می‌توانید آن را متوقف کنید یا کمی صبر کنید."))
 
     def job():
-        global _job_state
         try:
-            groups_done, skipped, failed = _group_products_job(channel, only_ungrouped=only_ungrouped)
-            with _job_lock:
-                _job_state = {"running": False, "channel": channel, "started": 0,
-                              "result": {"ok": failed == 0 or groups_done > 0, "grouped": groups_done,
-                                         "skipped": skipped, "failed": failed}}
+            groups_done, skipped, failed = _group_products_job(
+                channel, only_ungrouped=only_ungrouped,
+                cancel_check=lambda: _job_cancelled(jid),
+                progress_cb=lambda d, t, msg="": _job_progress(d, t, msg, jid=jid),
+            )
+            if _job_cancelled(jid):
+                _log("group", f"@{channel}: متوقف شد (grouped={groups_done}, skipped={skipped})", "warn")
+                _job_finish(jid, channel, {
+                    "ok": False, "cancelled": True,
+                    "grouped": groups_done, "skipped": skipped, "failed": failed,
+                    "error": f"گروه‌بندی متوقف شد ({groups_done} محصول پیش از توقف گروه‌بندی شد).",
+                })
+                return
+            _job_finish(jid, channel, {
+                "ok": failed == 0 or groups_done > 0, "grouped": groups_done,
+                "skipped": skipped, "failed": failed,
+            })
         except Exception as e:
-            with _job_lock:
-                _job_state = {"running": False, "channel": channel, "started": 0,
-                              "result": {"ok": False, "error": str(e)[:300]}}
+            _job_finish(jid, channel, {"ok": False, "error": str(e)[:300]})
 
     threading.Thread(target=job, daemon=True).start()
     flash(f"گروه‌بندی محصولات @{channel} شروع شد؛ نتیجه را از «وضعیت کار» ببینید.")
     return redirect(url_for("admin"))
 
 
-def _group_products_job(channel: str, only_ungrouped: bool = False) -> tuple:
+def _group_products_job(channel: str, only_ungrouped: bool = False,
+                        cancel_check=None, progress_cb=None) -> tuple:
     # گروه‌بندی zip-محور (قاعده کاربر): از هر zip تا zip قبلی = یک محصول
     pub_cfg = current_pub_cfg()
     if not publisher.publish_enabled(pub_cfg):
@@ -1583,7 +1728,12 @@ def _group_products_job(channel: str, only_ungrouped: bool = False) -> tuple:
           flush=True)
     grouped_done = skipped = failed = 0
     seen_folders = {}
-    for zg in zgroups:
+    for g_idx, zg in enumerate(zgroups, 1):
+        if cancel_check and cancel_check():
+            print(f"[group] @{channel}: cancelled at group {g_idx}/{len(zgroups)}", flush=True)
+            break
+        if progress_cb:
+            progress_cb(g_idx - 1, len(zgroups), f"گروه {g_idx} از {len(zgroups)}")
         try:
             members = [m for m in zg["members"] if m.get("media_url")]
             if not members:
@@ -1759,28 +1909,22 @@ def admin_clean_archives():
     r = require_admin()
     if r:
         return r
-    global _job_state
     channel = (request.form.get("channel") or _default_channel()).strip().lstrip("@")
     raw_limit = int(request.form.get("limit", 100) or 0)
     limit = 10**9 if raw_limit <= 0 else min(raw_limit, 1000)
     force_raw = (request.form.get("force") or "").strip().lower()
     force = force_raw in ("1", "all", "true")
     force_all = force_raw == "all"
-    with _job_lock:
-        if _job_state.get("running"):
-            return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ کمی صبر کنید."))
-        _job_state = {"running": True, "channel": channel + " (clean-archives)",
-                      "result": None, "started": time.time()}
+    jid = _job_try_start(channel + " (clean-archives)", detail=f"پاک‌سازی آرشیو @{channel}")
+    if not jid:
+        return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ می‌توانید آن را متوقف کنید یا کمی صبر کنید."))
 
     def job():
-        global _job_state
         import tempfile as _tf
         import shutil as _sh
         pub_cfg = current_pub_cfg()
         if not (publisher.publish_enabled(pub_cfg) and pub_cfg.get("ftp_host") and pub_cfg.get("ftp_user")):
-            with _job_lock:
-                _job_state = {"running": False, "channel": channel, "started": 0,
-                              "result": {"ok": False, "error": "FTP/endpoint تنظیم نشده است."}}
+            _job_finish(jid, channel, {"ok": False, "error": "FTP/endpoint تنظیم نشده است."})
             return
 
         all_msgs = store.get_messages(channel, 10**9)
@@ -1798,26 +1942,34 @@ def admin_clean_archives():
                 break
 
         cleaned = failed = stripped_total = 0
+        cancelled = False
         hdrs = {"User-Agent": publisher.BROWSER_UA, "Accept": "*/*",
                 "Referer": pub_cfg.get("media_base_url") or "https://stlkala.com/"}
         base_dir = (pub_cfg.get("ftp_remote_dir") or "").strip().strip("/")
-        updated = []
 
         for idx, m in enumerate(targets, 1):
-            _job_progress(idx - 1, len(targets), f"#{m.get('id')} — {(m.get('media_name') or '')[:45]}")
+            if _job_cancelled(jid):
+                cancelled = True
+                break
+            _job_progress(idx - 1, len(targets), f"#{m.get('id')} — {(m.get('media_name') or '')[:45]}", jid=jid)
             tmp_dir = _tf.mkdtemp(prefix="tg-clean-")
             try:
                 old_rel = (m.get("media_path") or "").lstrip("/")
                 old_fname = os.path.basename(old_rel) if old_rel else f"{m['id']}.zip"
                 dl_path = os.path.join(tmp_dir, old_fname)
 
-                # دانلود فایل فعلی از سایت به تمپ به‌صورت استریم
+                # دانلود فایل فعلی از سایت به تمپ به‌صورت استریم (با امکان توقف وسط دانلود)
                 with requests.get(m["media_url"], headers=hdrs, stream=True, timeout=60) as resp:
                     resp.raise_for_status()
                     with open(dl_path, "wb") as f:
                         for chunk in resp.iter_content(chunk_size=131072):
+                            if _job_cancelled(jid):
+                                cancelled = True
+                                break
                             if chunk:
                                 f.write(chunk)
+                if cancelled:
+                    break
 
                 res = archive_cleaner.clean_and_rezip(
                     local_path=dl_path,
@@ -1828,6 +1980,9 @@ def admin_clean_archives():
                 )
                 if not res.get("ok"):
                     raise RuntimeError(res.get("error") or "خطا در زیپ مجدد")
+                if _job_cancelled(jid):
+                    cancelled = True
+                    break
 
                 new_name = res["name"]
                 subdir = os.path.dirname(old_rel) if old_rel and "/" in old_rel else publisher.media_subdir(m)
@@ -1859,19 +2014,29 @@ def admin_clean_archives():
                 cleaned += 1
                 stripped_total += len(res.get("removed") or [])
                 _log("clean-archives", f"#{m['id']}: stripped={res.get('removed')} -> {new_name}", "ok")
-                _job_progress(idx, len(targets), f"✓ {new_name[:45]}")
+                _job_progress(idx, len(targets), f"✓ {new_name[:45]}", jid=jid)
             except Exception as ce:
                 failed += 1
                 _log("clean-archives", f"#{m.get('id')} err: {str(ce)[:150]}", "err")
-                _job_progress(idx, len(targets), f"✕ #{m.get('id')}")
+                _job_progress(idx, len(targets), f"✕ #{m.get('id')}", jid=jid)
             finally:
                 _sh.rmtree(tmp_dir, ignore_errors=True)
 
-        with _job_lock:
-            _job_state = {"running": False, "channel": channel, "started": 0,
-                          "result": {"ok": failed == 0 or cleaned > 0,
-                                     "cleaned": cleaned, "stripped": stripped_total,
-                                     "failed": failed, "total_candidates": len(targets)}}
+        if cancelled:
+            _log("clean-archives", f"@{channel}: متوقف شد (cleaned={cleaned}/{len(targets)}, failed={failed})", "warn")
+            _job_finish(jid, channel, {
+                "ok": False, "cancelled": True,
+                "cleaned": cleaned, "stripped": stripped_total,
+                "failed": failed, "total_candidates": len(targets),
+                "error": f"پاک‌سازی آرشیو متوقف شد ({cleaned} از {len(targets)} فایل پیش از توقف پاک‌سازی شد).",
+            })
+            return
+
+        _job_finish(jid, channel, {
+            "ok": failed == 0 or cleaned > 0,
+            "cleaned": cleaned, "stripped": stripped_total,
+            "failed": failed, "total_candidates": len(targets),
+        })
 
     threading.Thread(target=job, daemon=True).start()
     flash(f"پاک‌سازی و زیپ مجدد فایل‌های @{channel} شروع شد؛ نتیجه را از «وضعیت کار» ببینید.")
@@ -2214,27 +2379,25 @@ def admin_migrate_media():
     r = require_admin()
     if r:
         return r
-    global _job_state
     channel = request.form.get("channel", "").strip().lstrip("@")
     limit = min(int(request.form.get("limit", 500) or 500), 2000)
-    with _job_lock:
-        if _job_state.get("running"):
-            return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ کمی صبر کنید."))
-        _job_state = {"running": True, "channel": channel + " (migrate-media)",
-                      "result": None, "started": time.time()}
+    jid = _job_try_start(channel + " (migrate-media)", detail=f"مهاجرت رسانه‌های @{channel}")
+    if not jid:
+        return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ می‌توانید آن را متوقف کنید یا کمی صبر کنید."))
 
     def job():
-        global _job_state
         pub_cfg = current_pub_cfg()
         if not (publisher.publish_enabled(pub_cfg) and pub_cfg["ftp_host"]):
-            with _job_lock:
-                _job_state = {"running": False, "channel": channel, "started": 0,
-                              "result": {"ok": False,
-                                         "error": "FTP/endpoint ست نشده است."}}
+            _job_finish(jid, channel, {"ok": False, "error": "FTP/endpoint ست نشده است."})
             return
         msgs = store.get_messages(channel, limit)
         uploaded, skipped, fail = 0, 0, 0
-        for m in msgs:
+        cancelled = False
+        for idx, m in enumerate(msgs, 1):
+            if _job_cancelled(jid):
+                cancelled = True
+                break
+            _job_progress(idx - 1, len(msgs), f"رسانه #{m.get('id')}", jid=jid)
             mp = m.get("media_path") or ""
             if not mp:
                 continue
@@ -2255,10 +2418,14 @@ def admin_migrate_media():
             except Exception as me:
                 fail += 1
                 print(f"[migrate] @{channel}#{m.get('id')}: {me}", flush=True)
-        with _job_lock:
-            _job_state = {"running": False, "channel": channel, "started": 0,
-                          "result": {"ok": True, "uploaded": uploaded,
-                                     "skipped": skipped, "failed": fail}}
+        if cancelled:
+            _job_finish(jid, channel, {
+                "ok": False, "cancelled": True, "uploaded": uploaded,
+                "skipped": skipped, "failed": fail,
+                "error": f"مهاجرت رسانه متوقف شد ({uploaded} فایل پیش از توقف منتقل شد).",
+            })
+            return
+        _job_finish(jid, channel, {"ok": True, "uploaded": uploaded, "skipped": skipped, "failed": fail})
 
     threading.Thread(target=job, daemon=True).start()
     flash(f"مهاجرت رسانه‌های @{channel} شروع شد؛ نتیجه را از «وضعیت کار» ببینید.")

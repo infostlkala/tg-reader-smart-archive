@@ -194,7 +194,9 @@ def check_channel(api_id: int, api_hash: str, session_string: str, channel: str)
 def fetch_messages(api_id: int, api_hash: str, session_string: str,
                    channel: str, limit: int, min_id: int, media_root: str = "",
                    only_ids: list | None = None,
-                   offset_id: int = 0) -> dict:
+                   offset_id: int = 0,
+                   cancel_check=None,
+                   progress_cb=None) -> dict:
     """دریافت پیام‌های کانال (جدید به قدیم) بزرگ‌تر از min_id.
     offset_id: واکشی پیام‌های قدیمی‌تر از این شناسه (برداشت افزایشی تاریخچه).
     only_ids: اگر داده شود فقط همین شناسه‌ها واکشی می‌شود (بازیابی رسانه گم‌شده)."""
@@ -204,13 +206,21 @@ def fetch_messages(api_id: int, api_hash: str, session_string: str,
             await client.connect()
             entity = await client.get_entity(channel)
             out = []
+            cancelled = False
             if only_ids:
                 target_ids = {int(i) for i in only_ids}
+                total_est = len(target_ids)
                 async for m in client.iter_messages(entity, ids=list(target_ids)):
+                    if cancel_check and cancel_check():
+                        cancelled = True
+                        break
                     if m is None:
                         continue
                     out.append(await _message_item(m, channel, media_root, client))
+                    if progress_cb:
+                        progress_cb(len(out), total_est, f"دریافت پیام #{m.id}")
             else:
+                total_est = int(limit) if int(limit) > 0 else 0
                 kwargs = {"limit": int(limit) if int(limit) > 0 else None}
                 if min_id:
                     kwargs["min_id"] = int(min_id)
@@ -220,8 +230,13 @@ def fetch_messages(api_id: int, api_hash: str, session_string: str,
                 if offset_id:
                     kwargs["offset_id"] = int(offset_id)
                 async for m in client.iter_messages(entity, **kwargs):
+                    if cancel_check and cancel_check():
+                        cancelled = True
+                        break
                     out.append(await _message_item(m, channel, media_root, client))
-            return {"ok": True, "messages": out,
+                    if progress_cb:
+                        progress_cb(len(out), total_est, f"دریافت پیام #{m.id}")
+            return {"ok": True, "messages": out, "cancelled": cancelled,
                     "title": getattr(entity, "title", channel)}
         except FloodWaitError as e:
             return {"ok": False, "error": f"محدودیت تلگرام: {e.seconds} ثانیه صبر کنید."}

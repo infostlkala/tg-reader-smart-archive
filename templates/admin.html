@@ -528,8 +528,10 @@ table.pro tr:hover td { background: rgba(148, 163, 184, .04); }
             <span style="font-weight:700;color:#fff;">📋 وضعیت کار پس‌زمینه</span>
             <span id="job-badge" class="badge b-slate">در حال بررسی...</span>
           </div>
-          <div style="display:flex;align-items:center;gap:8px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span id="job-meta" class="muted"></span>
+            <button class="btn btn-danger btn-sm" id="job-stop-btn" style="display:none;" onclick="cancelJob(false)" title="توقف ایمن کار پس از پایان مرحله جاری">⏹ توقف کار</button>
+            <button class="btn btn-danger btn-sm" id="job-force-btn" style="display:none;background:#b91c1c;color:#fff;" onclick="cancelJob(true)" title="لغو فوری و آزادسازی صف">⚡ لغو اجباری</button>
             <button class="btn btn-ghost btn-sm" onclick="checkJob()">🔄 تازه‌سازی</button>
           </div>
         </div>
@@ -1112,35 +1114,72 @@ function goTab(name, title) {
   if (name === 'migrate') fetchMigrationBundle().catch(() => {});
 }
 
-// ══════════ Job Status (Real Progress %) ══════════
+// ══════════ Job Status & Cancel (Real Progress %) ══════════
+async function cancelJob(force = false) {
+  if (force && !confirm('لغو اجباری باعث آزاد شدن فوری صف می‌شود (اگر عملیات در حال انتظار روی شبکه گیر کرده باشد). ادامه می‌دهید؟')) return;
+  const stopBtn = document.getElementById('job-stop-btn');
+  const forceBtn = document.getElementById('job-force-btn');
+  if (stopBtn) stopBtn.disabled = true;
+  if (forceBtn) forceBtn.disabled = true;
+  try {
+    const r = await fetch('{{ url_for("admin_job_cancel") }}', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({force})
+    });
+    const d = await r.json();
+    if (d.ok) {
+      toast(d.message || (force ? '⚡ کار لغو اجباری شد' : '⏹ درخواست توقف ارسال شد'), force ? 'ok' : 'ok');
+      checkJob();
+    } else {
+      toast('❌ ' + (d.error || 'خطا در توقف کار'), 'err');
+    }
+  } catch (e) {
+    toast('❌ ' + e, 'err');
+  } finally {
+    if (stopBtn) stopBtn.disabled = false;
+    if (forceBtn) forceBtn.disabled = false;
+  }
+}
+
 async function checkJob() {
   if (jobTimer) { clearTimeout(jobTimer); jobTimer = null; }
   const badge = document.getElementById('job-badge');
   const body = document.getElementById('job-body');
   const meta = document.getElementById('job-meta');
+  const stopBtn = document.getElementById('job-stop-btn');
+  const forceBtn = document.getElementById('job-force-btn');
   try {
     const r = await fetch('{{ url_for("admin_job_status") }}', {cache:'no-store'});
     const d = await r.json();
     if (d.running) {
       const pct = d.percent != null ? d.percent : Math.min((d.elapsed / 300) * 100, 95);
-      badge.className = 'badge b-blue';
-      badge.textContent = 'در حال اجرا';
+      const cancelling = !!d.cancelling;
+      badge.className = 'badge ' + (cancelling ? 'b-amber' : 'b-blue');
+      badge.textContent = cancelling ? 'در حال توقف...' : 'در حال اجرا';
+      if (stopBtn) stopBtn.style.display = cancelling ? 'none' : '';
+      if (forceBtn) forceBtn.style.display = cancelling ? '' : 'none';
       const cntTxt = d.total > 0 ? `${d.done} / ${d.total} (${pct}%)` : `${d.elapsed} ثانیه`;
       meta.textContent = `${d.channel} · ${cntTxt}`;
       body.innerHTML = `
-        <div style="display:flex;justify-content:space-between;font-size:12.5px;color:#cbd5e1;">
+        <div style="display:flex;justify-content:space-between;font-size:12.5px;color:${cancelling ? '#fcd34d' : '#cbd5e1'};">
           <span><span class="spinner"></span> ${esc(d.detail || d.channel)}</span>
           <b>${esc(cntTxt)}</b>
         </div>
         <div class="progress-track"><div class="progress-fill" style="width:${Math.max(3, pct)}%"></div></div>`;
-      jobTimer = setTimeout(checkJob, 4000);
+      jobTimer = setTimeout(checkJob, cancelling ? 2000 : 4000);
     } else if (d.result) {
+      if (stopBtn) stopBtn.style.display = 'none';
+      if (forceBtn) forceBtn.style.display = 'none';
       const res = d.result;
-      badge.className = 'badge ' + (res.ok ? 'b-green' : 'b-red');
-      badge.textContent = res.ok ? 'کامل شد ✓' : 'خطا';
+      const cancelled = !!res.cancelled;
+      badge.className = 'badge ' + (cancelled ? 'b-amber' : (res.ok ? 'b-green' : 'b-red'));
+      badge.textContent = cancelled ? 'متوقف شد ⏹' : (res.ok ? 'کامل شد ✓' : 'خطا');
       meta.textContent = d.channel || '';
       let msg = '';
-      if (res.ok) {
+      if (cancelled) {
+        msg = `⏹ ${res.error || 'عملیات توسط مدیر متوقف شد.'}`;
+      } else if (res.ok) {
         if (res.cleaned !== undefined) msg = `✅ پاک‌سازی آرشیو کامل شد: ${res.cleaned} فایل زیپ جدید (${res.stripped||0} فایل تبلیغاتی حذف شد، خطا: ${res.failed||0})`;
         else if (res.products !== undefined) msg = `✅ برداشت تاریخچه: ${res.products}/${res.target} محصول (${res.rounds} دور)`;
         else if (res.grouped !== undefined) msg = `✅ گروه‌بندی: ${res.grouped} محصول (ردشده: ${res.skipped||0}، خطا: ${res.failed||0})`;
@@ -1149,8 +1188,10 @@ async function checkJob() {
       } else {
         msg = `❌ ${res.error || 'عملیات ناموفق بود'}`;
       }
-      body.innerHTML = `<div style="color:${res.ok ? '#6ee7b7' : '#fca5a5'};font-weight:600;">${esc(msg)}</div>`;
+      body.innerHTML = `<div style="color:${cancelled ? '#fcd34d' : (res.ok ? '#6ee7b7' : '#fca5a5')};font-weight:600;">${esc(msg)}</div>`;
     } else {
+      if (stopBtn) stopBtn.style.display = 'none';
+      if (forceBtn) forceBtn.style.display = 'none';
       badge.className = 'badge b-slate';
       badge.textContent = 'آماده';
       meta.textContent = '';
