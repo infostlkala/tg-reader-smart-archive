@@ -569,7 +569,15 @@ table.pro tr:hover td { background: rgba(148, 163, 184, .04); }
           <div class="card">
             <div class="card-head">
               <h2>📊 تحلیل آرشیو و دسته‌بندی‌ها</h2>
-              <button class="btn btn-ghost btn-sm" onclick="loadStats()">بروزرسانی آمار</button>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <select class="input" id="dash-ch-sel" style="width:auto;padding:5px 10px;font-size:12px;" onchange="loadStats()">
+                  <option value="all">همه کانال‌ها ({{ counts|length }})</option>
+                  {% for ch in counts.keys() %}
+                    <option value="{{ ch }}">@{{ ch }}</option>
+                  {% endfor %}
+                </select>
+                <button class="btn btn-ghost btn-sm" onclick="loadStats()">بروزرسانی</button>
+              </div>
             </div>
             <div id="cat-chart"><span class="spinner"></span> در حال بارگذاری نمودار...</div>
             <div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--border);">
@@ -617,6 +625,10 @@ table.pro tr:hover td { background: rgba(148, 163, 184, .04); }
                 <span class="t">☁️ بکاپ ابری سرور</span>
                 <span class="d">ذخیره سشن و تنظیمات روی سایت</span>
               </button>
+              <button class="qa-btn" type="button" onclick="goTab('channels', '📢 کانال‌ها و عملیات'); setTimeout(()=>document.getElementById('new-ch-input')?.focus(), 120)">
+                <span class="t">➕ افزودن کانال جدید</span>
+                <span class="d">اتصال کانال تلگرام جدید</span>
+              </button>
             </div>
             <div id="quick-action-result" style="margin-top:12px;"></div>
           </div>
@@ -639,6 +651,12 @@ table.pro tr:hover td { background: rgba(148, 163, 184, .04); }
             <span class="muted" id="prod-count-lbl">در حال بارگذاری...</span>
           </div>
           <div class="toolbar">
+            <select class="input" id="prod-ch-sel" style="width:auto;min-width:165px;" onchange="loadProducts(1)">
+              <option value="all">همه کانال‌ها</option>
+              {% for ch in counts.keys() %}
+                <option value="{{ ch }}">@{{ ch }}</option>
+              {% endfor %}
+            </select>
             <input class="input" type="search" id="prod-search" placeholder="جستجو در عنوان، نام فایل زیپ، پوشه، تگ یا شناسه..." style="flex:1;min-width:220px;" onkeydown="if(event.key==='Enter') loadProducts(1)">
             <button class="btn btn-primary" onclick="loadProducts(1)">🔍 جستجو</button>
           </div>
@@ -656,6 +674,31 @@ table.pro tr:hover td { background: rgba(148, 163, 184, .04); }
 
       <!-- ════════════════════ TAB 3: CHANNELS & OPERATIONS ════════════════════ -->
       <section class="tab-pane" id="tab-channels">
+        <!-- Add New Channel Card -->
+        <div class="card" style="border-color:rgba(59,130,246,.35);background:linear-gradient(135deg,rgba(59,130,246,.08),rgba(139,92,246,.06)),var(--surface);">
+          <div class="card-head">
+            <h2>➕ افزودن کانال تلگرام جدید</h2>
+            <span class="muted">نام کاربری یا لینک کامل کانال را وارد کنید</span>
+          </div>
+          <form id="add-ch-form" onsubmit="submitAddChannel(event)">
+            <div class="toolbar" style="margin-bottom:10px;">
+              <input class="input" id="new-ch-input" name="channel" placeholder="مثال: morozprintm یا @mychannel یا https://t.me/mychannel" dir="ltr" style="flex:1;min-width:240px;" required>
+              <button class="btn btn-primary" id="add-ch-btn" type="submit">➕ افزودن کانال</button>
+            </div>
+            <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:center;">
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:#cbd5e1;cursor:pointer;">
+                <input type="checkbox" id="new-ch-verify" checked style="width:16px;height:16px;accent-color:var(--blue);">
+                بررسی زنده وجود و دسترسی کانال در تلگرام
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:#cbd5e1;cursor:pointer;">
+                <input type="checkbox" id="new-ch-fetch" checked style="width:16px;height:16px;accent-color:var(--blue);">
+                شروع فوری دریافت اولین پیام‌ها پس از افزودن
+              </label>
+            </div>
+          </form>
+          <div id="add-ch-msg" style="margin-top:10px;"></div>
+        </div>
+
         {% for ch, c in counts.items() %}
         <div class="card">
           <div class="card-head">
@@ -665,7 +708,11 @@ table.pro tr:hover td { background: rgba(148, 163, 184, .04); }
                 📦 {{ product_counts.get(ch, 0) }} محصول گروه‌بندی‌شده · 💬 {{ c }} پیام ذخیره‌شده
               </div>
             </div>
-            <span class="badge b-green">● کانال فعال</span>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span class="badge b-green">● کانال فعال</span>
+              <a class="btn btn-ghost btn-sm" href="https://t.me/{{ ch }}" target="_blank" rel="noopener">تلگرام ↗</a>
+              <button class="btn btn-danger btn-sm" type="button" data-ch="{{ ch }}" onclick="removeChannel(this.dataset.ch)">🗑 حذف</button>
+            </div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <form method="post" action="{{ url_for('admin_fetch') }}">
@@ -714,7 +761,7 @@ table.pro tr:hover td { background: rgba(148, 163, 184, .04); }
           </div>
         </div>
         {% else %}
-        <div class="alert info">هنوز کانالی تعریف نشده است؛ از تب تنظیمات کانال اضافه کنید.</div>
+        <div class="alert info">هنوز کانالی تعریف نشده است؛ از کادر بالا اولین کانال خود را اضافه کنید.</div>
         {% endfor %}
       </section>
 
@@ -1118,8 +1165,10 @@ async function checkJob() {
 
 // ══════════ Analytics & Dashboard Stats ══════════
 async function loadStats() {
+  const chSel = document.getElementById('dash-ch-sel');
+  const ch = chSel ? chSel.value : 'all';
   try {
-    const r = await fetch('{{ url_for("admin_stats") }}?channel=' + encodeURIComponent(DEFAULT_CH), {cache:'no-store'});
+    const r = await fetch('{{ url_for("admin_stats") }}?channel=' + encodeURIComponent(ch), {cache:'no-store'});
     const d = await r.json();
     if (!d.ok) return;
     document.getElementById('kpi-products').textContent = d.total_products;
@@ -1204,9 +1253,11 @@ async function loadProducts(page = 1) {
   prodPage = page;
   const grid = document.getElementById('products-list');
   const q = document.getElementById('prod-search').value.trim();
+  const chSel = document.getElementById('prod-ch-sel');
+  const ch = chSel ? chSel.value : 'all';
   grid.innerHTML = '<div class="muted"><span class="spinner"></span> در حال بارگذاری محصولات...</div>';
   try {
-    const url = `{{ url_for("admin_products_list") }}?channel=${encodeURIComponent(DEFAULT_CH)}&filter=${encodeURIComponent(prodFilter)}&q=${encodeURIComponent(q)}&page=${page}`;
+    const url = `{{ url_for("admin_products_list") }}?channel=${encodeURIComponent(ch)}&filter=${encodeURIComponent(prodFilter)}&q=${encodeURIComponent(q)}&page=${page}`;
     const r = await fetch(url, {cache:'no-store'});
     const d = await r.json();
     if (!d.ok) { grid.innerHTML = `<div class="alert err">${esc(d.error)}</div>`; return; }
@@ -1218,7 +1269,8 @@ async function loadProducts(page = 1) {
       return;
     }
     grid.innerHTML = d.items.map(it => {
-      prodItemsCache[it.folder] = it;
+      const key = it.channel + '/' + it.folder;
+      prodItemsCache[key] = it;
       const thumb = it.cover_url && !it.cover_is_video
         ? `<img src="${esc(it.cover_url)}" loading="lazy" alt="" onerror="this.remove()">`
         : (it.cover_is_video ? '🎬' : '📦');
@@ -1232,6 +1284,7 @@ async function loadProducts(page = 1) {
             <div class="pcard-title">${esc(it.title)}</div>
             <div class="pcard-file" title="${esc(it.file_name)}">${esc(it.file_name || it.folder)}</div>
             <div class="pcard-badges">
+              <span class="badge b-slate">@${esc(it.channel)}</span>
               <span class="badge b-slate">#${esc(it.newest_id)}</span>
               <span class="badge b-slate">${esc(it.category)}</span>
               ${cleanB}${aiB}
@@ -1240,8 +1293,8 @@ async function loadProducts(page = 1) {
         </div>
         <div class="pcard-foot">
           <div style="display:flex;gap:6px;">
-            <button class="btn btn-primary btn-sm" onclick="openEditModal(${JSON.stringify(it.folder)})">✏️ ویرایش</button>
-            <button class="btn btn-ghost btn-sm" onclick="enrichSingleProduct(${JSON.stringify(it.folder)}, this)">✨ AI</button>
+            <button class="btn btn-primary btn-sm" data-key="${esc(key)}" onclick="openEditModal(this.dataset.key)">✏️ ویرایش</button>
+            <button class="btn btn-ghost btn-sm" data-ch="${esc(it.channel)}" data-folder="${esc(it.folder)}" onclick="enrichSingleProduct(this.dataset.ch, this.dataset.folder, this)">✨ AI</button>
           </div>
           <div style="display:flex;gap:6px;">
             ${it.file_url ? `<a class="btn btn-ghost btn-sm" href="${esc(it.file_url)}" download>⬇ فایل</a>` : ''}
@@ -1305,13 +1358,13 @@ async function saveProductEdit() {
   finally { btn.disabled = false; btn.textContent = '💾 ذخیره و انتشار روی سایت'; }
 }
 
-async function enrichSingleProduct(folder, btn) {
+async function enrichSingleProduct(channel, folder, btn) {
   const orig = btn.innerHTML;
   btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
   try {
     const r = await fetch('{{ url_for("admin_product_ai_enrich") }}', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({channel: DEFAULT_CH, folder})
+      body: JSON.stringify({channel, folder})
     });
     const d = await r.json();
     if (d.ok) {
@@ -1322,6 +1375,62 @@ async function enrichSingleProduct(folder, btn) {
     }
   } catch (e) { toast('❌ ' + e, 'err'); }
   finally { btn.disabled = false; btn.innerHTML = orig; }
+}
+
+// ══════════ Add / Remove Channels ══════════
+async function submitAddChannel(ev) {
+  ev.preventDefault();
+  const inp = document.getElementById('new-ch-input');
+  const btn = document.getElementById('add-ch-btn');
+  const msg = document.getElementById('add-ch-msg');
+  const raw = (inp.value || '').trim();
+  if (!raw) return;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> در حال بررسی...';
+  msg.innerHTML = '<div class="alert info"><span class="spinner"></span> در حال بررسی کانال در تلگرام و ذخیره...</div>';
+  try {
+    const r = await fetch('{{ url_for("admin_channel_add") }}', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        channel: raw,
+        verify: document.getElementById('new-ch-verify').checked,
+        fetch_now: document.getElementById('new-ch-fetch').checked
+      })
+    });
+    const d = await r.json();
+    if (d.ok) {
+      msg.innerHTML = `<div class="alert ok">✅ کانال <b>@${esc(d.channel)}</b> (${esc(d.title)}) با موفقیت اضافه شد! صفحه در حال تازه‌سازی است...</div>`;
+      toast(`✅ کانال @${d.channel} اضافه شد`, 'ok');
+      setTimeout(() => window.location.reload(), 900);
+    } else {
+      msg.innerHTML = `<div class="alert err">❌ ${esc(d.error || 'خطا در افزودن کانال')}</div>`;
+      toast('❌ ' + (d.error || 'خطا'), 'err');
+    }
+  } catch (e) {
+    msg.innerHTML = `<div class="alert err">❌ ${esc(e)}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '➕ افزودن کانال';
+  }
+}
+
+async function removeChannel(ch) {
+  if (!confirm(`کانال @${ch} از لیست دریافت خودکار حذف شود؟ (پست‌های قبلی پاک نمی‌شوند)`)) return;
+  try {
+    const r = await fetch('{{ url_for("admin_channel_remove") }}', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({channel: ch})
+    });
+    const d = await r.json();
+    if (d.ok) {
+      toast(`کانال @${ch} حذف شد`, 'ok');
+      setTimeout(() => window.location.reload(), 600);
+    } else {
+      toast('❌ ' + (d.error || 'خطا'), 'err');
+    }
+  } catch (e) { toast('❌ ' + e, 'err'); }
 }
 
 // ══════════ Live Logs Console ══════════

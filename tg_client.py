@@ -149,6 +149,48 @@ def sign_in(api_id: int, api_hash: str, session_string: str,
     return _run(job)
 
 
+def normalize_channel(raw: str) -> str:
+    """استخراج نام کاربری تمیز کانال از @username یا لینک کامل t.me/username."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/(?:s/)?", "", s, flags=re.IGNORECASE)
+    s = s.split("?", 1)[0].split("#", 1)[0].strip("/")
+    # اگر لینک پست باشد مثل channel/12345 فقط نام کانال را بگیر
+    if "/" in s and not s.startswith("+"):
+        s = s.split("/", 1)[0]
+    s = s.lstrip("@").strip()
+    return s
+
+
+def check_channel(api_id: int, api_hash: str, session_string: str, channel: str) -> dict:
+    """بررسی دسترسی و وجود کانال در تلگرام پیش از افزودن به لیست کانال‌ها."""
+    ch = normalize_channel(channel)
+    if not ch:
+        return {"ok": False, "error": "نام کانال نامعتبر است."}
+
+    async def job(loop):
+        client = _make(session_string, api_id, api_hash, loop)
+        try:
+            await client.connect()
+            entity = await client.get_entity(ch)
+            username = getattr(entity, "username", None) or ch
+            title = getattr(entity, "title", None) or username
+            return {"ok": True, "username": username, "title": title}
+        except FloodWaitError as e:
+            return {"ok": False, "error": f"محدودیت تلگرام: {e.seconds} ثانیه صبر کنید."}
+        except ChannelPrivateError:
+            return {"ok": False, "error": "این کانال خصوصی است و حساب متصل به آن دسترسی ندارد."}
+        except UsernameNotOccupiedError:
+            return {"ok": False, "error": f"کانال @{ch} در تلگرام وجود ندارد."}
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:200]}
+        finally:
+            await _close(client)
+
+    return _run(job)
+
+
 def fetch_messages(api_id: int, api_hash: str, session_string: str,
                    channel: str, limit: int, min_id: int, media_root: str = "",
                    only_ids: list | None = None,

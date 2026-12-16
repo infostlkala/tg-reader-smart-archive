@@ -192,7 +192,7 @@ function product_tags(array $members) {
     return array_slice(array_keys($tags), 0, 5);
 }
 
-// گروه‌بندی ردیف‌ها
+// گروه‌بندی ردیف‌ها (کلید ترکیبی کانال/پوشه برای پشتیبانی کامل از چند کانال)
 $products = [];
 $ungrouped = [];
 foreach ($rows as $m) {
@@ -200,21 +200,30 @@ foreach ($rows as $m) {
         $m['media_url'] = encode_media_url($m['media_url']);
     }
     if (!empty($m['product_folder']) && !empty($m['media_url'])) {
-        $products[$m['product_folder']][] = $m;
+        $key = (string)$m['channel'] . '/' . (string)$m['product_folder'];
+        $products[$key][] = $m;
     } elseif (!empty($m['media_url'])) {
         $ungrouped[] = $m;
     }
 }
 
-// مرتب‌سازی محصولات بر اساس جدیدترین شناسه عددی
+// مرتب‌سازی محصولات بر اساس جدیدترین تاریخ و شناسه عددی
 uasort($products, function ($a, $b) {
+    $da = isset($a[0]['date']) ? (string)$a[0]['date'] : '';
+    $db = isset($b[0]['date']) ? (string)$b[0]['date'] : '';
+    if ($da !== $db) {
+        return strcmp($db, $da);
+    }
     return product_max_id($b) <=> product_max_id($a);
 });
 
-// ساخت لیست ساختاریافته محصولات + جمع‌آوری دسته‌بندی‌ها
+// ساخت لیست ساختاریافته محصولات + جمع‌آوری دسته‌بندی‌ها و کانال‌ها
 $categories = [];
+$channels = [];
 $allCards = [];
-foreach ($products as $folder => $members) {
+foreach ($products as $key => $members) {
+    $folder = (string)$members[0]['product_folder'];
+    $chan = (string)$members[0]['channel'];
     $title = product_title($members);
     $desc = product_description($members);
     $cat = product_category($members);
@@ -227,10 +236,14 @@ foreach ($products as $folder => $members) {
         $categories[$cat] = 0;
     }
     $categories[$cat]++;
+    if (!isset($channels[$chan])) {
+        $channels[$chan] = 0;
+    }
+    $channels[$chan]++;
 
     $allCards[] = [
         'folder' => $folder,
-        'hash' => md5($folder),
+        'hash' => md5($key),
         'title' => $title,
         'desc' => $desc,
         'cat' => $cat,
@@ -238,23 +251,28 @@ foreach ($products as $folder => $members) {
         'file' => $file,
         'visuals' => $visuals,
         'newest' => $newest,
-        'channel' => (string)$members[0]['channel'],
+        'channel' => $chan,
         'search_haystack' => mb_strtolower(
-            $title . ' ' . $desc . ' ' . $cat . ' ' . implode(' ', $tags) . ' ' . $folder . ' ' . ($file ? (string)$file['media_name'] : ''),
+            $chan . ' ' . $title . ' ' . $desc . ' ' . $cat . ' ' . implode(' ', $tags) . ' ' . $folder . ' ' . ($file ? (string)$file['media_name'] : ''),
             'UTF-8'
         ),
     ];
 }
 arsort($categories);
+arsort($channels);
 
-// فیلتر جستجو و دسته‌بندی
+// فیلتر جستجو، دسته‌بندی و کانال
 $q = isset($_GET['q']) ? trim((string)$_GET['q']) : '';
 $activeCat = isset($_GET['cat']) ? trim((string)$_GET['cat']) : '';
+$activeCh = isset($_GET['ch']) ? trim((string)$_GET['ch']) : '';
 $onlyWithFile = isset($_GET['files']) && $_GET['files'] === '1';
 
 $filtered = [];
 $qLower = mb_strtolower($q, 'UTF-8');
 foreach ($allCards as $card) {
+    if ($activeCh !== '' && $card['channel'] !== $activeCh) {
+        continue;
+    }
     if ($activeCat !== '' && $card['cat'] !== $activeCat) {
         continue;
     }
@@ -277,10 +295,11 @@ if ($page > $totalPages) {
 }
 $pageCards = array_slice($filtered, ($page - 1) * $perPage, $perPage);
 
-function page_url($p, $q, $cat, $files) {
+function page_url($p, $q, $cat, $files, $ch = '') {
     $params = [];
     if ($q !== '') $params['q'] = $q;
     if ($cat !== '') $params['cat'] = $cat;
+    if ($ch !== '') $params['ch'] = $ch;
     if ($files) $params['files'] = '1';
     if ($p > 1) $params['page'] = $p;
     return '?' . http_build_query($params);
@@ -420,21 +439,35 @@ function page_url($p, $q, $cat, $files) {
     <?php if ($activeCat !== ''): ?>
       <input type="hidden" name="cat" value="<?= h($activeCat) ?>">
     <?php endif; ?>
+    <?php if ($activeCh !== ''): ?>
+      <input type="hidden" name="ch" value="<?= h($activeCh) ?>">
+    <?php endif; ?>
     <label class="chk">
       <input type="checkbox" name="files" value="1" <?= $onlyWithFile ? 'checked' : '' ?>>
       فقط دارای فایل دانلودی
     </label>
     <button type="submit">🔍 جستجو</button>
-    <?php if ($q !== '' || $activeCat !== '' || $onlyWithFile): ?>
+    <?php if ($q !== '' || $activeCat !== '' || $activeCh !== '' || $onlyWithFile): ?>
       <a class="reset" href="?">پاک کردن فیلتر ✕</a>
     <?php endif; ?>
   </form>
 
+  <?php if (count($channels) > 1): ?>
+  <div class="cats" style="margin-bottom:10px;">
+    <a class="cat-chip <?= $activeCh === '' ? 'active' : '' ?>" href="<?= h(page_url(1, $q, $activeCat, $onlyWithFile, '')) ?>">📢 همه کانال‌ها (<?= count($allCards) ?>)</a>
+    <?php foreach ($channels as $chName => $chCnt): ?>
+      <a class="cat-chip <?= $activeCh === $chName ? 'active' : '' ?>" href="<?= h(page_url(1, $q, $activeCat, $onlyWithFile, $chName)) ?>">
+        @<?= h($chName) ?> (<?= $chCnt ?>)
+      </a>
+    <?php endforeach; ?>
+  </div>
+  <?php endif; ?>
+
   <?php if (count($categories) > 1): ?>
   <div class="cats">
-    <a class="cat-chip <?= $activeCat === '' ? 'active' : '' ?>" href="<?= h(page_url(1, $q, '', $onlyWithFile)) ?>">همه (<?= count($allCards) ?>)</a>
+    <a class="cat-chip <?= $activeCat === '' ? 'active' : '' ?>" href="<?= h(page_url(1, $q, '', $onlyWithFile, $activeCh)) ?>">همه (<?= count($allCards) ?>)</a>
     <?php foreach ($categories as $catName => $catCnt): ?>
-      <a class="cat-chip <?= $activeCat === $catName ? 'active' : '' ?>" href="<?= h(page_url(1, $q, $catName, $onlyWithFile)) ?>">
+      <a class="cat-chip <?= $activeCat === $catName ? 'active' : '' ?>" href="<?= h(page_url(1, $q, $catName, $onlyWithFile, $activeCh)) ?>">
         <?= h($catName) ?> (<?= $catCnt ?>)
       </a>
     <?php endforeach; ?>
@@ -488,6 +521,7 @@ function page_url($p, $q, $cat, $files) {
         <?php if ($card['desc']): ?><div class="desc"><?= h($card['desc']) ?></div><?php endif; ?>
         <div class="meta">
           <span>#<?= h($card['newest']) ?></span>
+          <?php if (count($channels) > 1): ?><span dir="ltr">@<?= h($card['channel']) ?></span><?php endif; ?>
           <?php if ($file): ?><span>📎 <?= h(mb_substr((string)$file['media_name'] ?: 'فایل محصول', 0, 34)) ?></span><?php endif; ?>
         </div>
         <?php if ($card['tags']): ?>
@@ -507,7 +541,7 @@ function page_url($p, $q, $cat, $files) {
   <?php if ($totalPages > 1): ?>
   <div class="pager">
     <?php if ($page > 1): ?>
-      <a href="<?= h(page_url($page - 1, $q, $activeCat, $onlyWithFile)) ?>">← صفحه قبل</a>
+      <a href="<?= h(page_url($page - 1, $q, $activeCat, $onlyWithFile, $activeCh)) ?>">← صفحه قبل</a>
     <?php endif; ?>
     <?php
       $startP = max(1, $page - 2);
@@ -517,11 +551,11 @@ function page_url($p, $q, $cat, $files) {
       <?php if ($p === $page): ?>
         <span class="cur"><?= $p ?></span>
       <?php else: ?>
-        <a href="<?= h(page_url($p, $q, $activeCat, $onlyWithFile)) ?>"><?= $p ?></a>
+        <a href="<?= h(page_url($p, $q, $activeCat, $onlyWithFile, $activeCh)) ?>"><?= $p ?></a>
       <?php endif; ?>
     <?php endfor; ?>
     <?php if ($page < $totalPages): ?>
-      <a href="<?= h(page_url($page + 1, $q, $activeCat, $onlyWithFile)) ?>">صفحه بعد →</a>
+      <a href="<?= h(page_url($page + 1, $q, $activeCat, $onlyWithFile, $activeCh)) ?>">صفحه بعد →</a>
     <?php endif; ?>
   </div>
   <?php endif; ?>
@@ -529,7 +563,7 @@ function page_url($p, $q, $cat, $files) {
   <div style="text-align:center;padding:50px 20px;color:var(--muted);">هیچ محصولی با این فیلتر پیدا نشد.</div>
 <?php endif; ?>
 
-<?php if ($ungrouped && $page === 1 && $q === '' && $activeCat === ''): ?>
+<?php if ($ungrouped && $page === 1 && $q === '' && $activeCat === '' && $activeCh === ''): ?>
   <h2 class="sec">🗂 سایر رسانه‌ها (<?= count($ungrouped) ?>)</h2>
   <div class="grid">
   <?php foreach (array_slice($ungrouped, 0, 12) as $m): ?>

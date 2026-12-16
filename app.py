@@ -204,7 +204,7 @@ def auto_hydrate_from_cloud(force: bool = False, include_messages: bool = True) 
             channels_seen = set()
             offset = 0
             page_size = 500
-            while restored_messages < 5000:
+            while restored_messages < 10000:
                 batch = publisher._post_json(
                     cfg, {"action": "export_messages", "limit": page_size, "offset": offset},
                     timeout=35, retries=2
@@ -902,10 +902,18 @@ def admin_save():
     r = require_admin()
     if r:
         return r
+    raw_channels = [tg_client.normalize_channel(c) for c in
+                    request.form.get("channels", "").splitlines() if c.strip()]
+    # حذف تکراری با حفظ ترتیب
+    dedup_channels = []
+    seen_ch = set()
+    for c in raw_channels:
+        if c and c.lower() not in seen_ch:
+            seen_ch.add(c.lower())
+            dedup_channels.append(c)
     s = {
         "engine": request.form.get("engine", "telethon"),
-        "channels": [c.strip().lstrip("@") for c in
-                     request.form.get("channels", "").splitlines() if c.strip()],
+        "channels": dedup_channels,
         "history_limit": int(request.form.get("history_limit", 100) or 100),
         "web_max_pages": int(request.form.get("web_max_pages", 5) or 5),
         "refresh_interval": int(request.form.get("refresh_interval", 60) or 60),
@@ -916,6 +924,100 @@ def admin_save():
     store.save_settings(s)
     _sync_state_async("admin_save")
     flash("تنظیمات ذخیره شد ✓ (بکاپ ابری هم به‌روزرسانی شد)")
+    return redirect(url_for("admin"))
+
+
+@app.route("/admin/channels/add", methods=["POST"])
+def admin_channel_add():
+    """افزودن کانال جدید (پشتیبانی از @username یا لینک t.me/...) + بررسی زنده در تلگرام + دریافت اولیه اختیاری."""
+    r = require_admin()
+    if r:
+        return (jsonify({"ok": False, "error": "unauthorized"}), 401) if request.is_json else r
+    is_json = request.is_json
+    data = request.get_json(silent=True) if is_json else request.form
+    raw = (data.get("channel") or "").strip()
+    verify = str(data.get("verify", "1")).lower() not in ("0", "false", "off")
+    fetch_now = str(data.get("fetch_now", "1")).lower() not in ("0", "false", "off")
+
+    ch = tg_client.normalize_channel(raw)
+    if not ch or not all(c.isalnum() or c in "_-." for c in ch):
+        err = "نام کانال نامعتبر است (مثال: morozprintm یا https://t.me/morozprintm)."
+        return (jsonify({"ok": False, "error": err}), 400) if is_json else (flash(err) or redirect(url_for("admin")))
+
+    s = store.get_settings()
+    channels = list(s.get("channels") or [])
+    if any(c.lower() == ch.lower() for c in channels):
+        err = f"کانال @{ch} از قبل در لیست وجود دارد."
+        return (jsonify({"ok": False, "error": err}), 400) if is_json else (flash(err) or redirect(url_for("admin")))
+
+    title = ch
+    api_id = int(API_ID_ENV or s.get("api_id", "") or 0)
+    api_hash = API_HASH_ENV or s.get("api_hash", "")
+    sess = TG_SESSION_ENV or s.get("tg_session", "")
+    if verify and api_id and api_hash and sess and s.get("engine", "telethon") == "telethon":
+        chk = tg_client.check_channel(api_id, api_hash, sess, ch)
+        if not chk.get("ok"):
+            err = chk.get("error", "خطا در بررسی کانال")
+            return (jsonify({"ok": False, "error": err}), 400) if is_json else (flash(f"❌ {err}") or redirect(url_for("admin")))
+        ch = chk.get("username") or ch
+        title = chk.get("title") or ch
+
+    channels.append(ch)
+    store.save_settings({"channels": channels})
+    _sync_state_async("channel_add")
+    _log("channels", f"کانال جدید اضافه شد: @{ch} ({title})", "ok")
+
+    started_fetch = False
+    if fetch_now:
+        global _job_state
+        with _job_lock:
+            if not _job_state.get("running"):
+                _job_state = {"running": True, "channel": ch + " (initial-fetch)",
+                              "result": None, "started": time.time(),
+                              "done": 0, "total": 0, "detail": f"دریافت اولیه @{ch}"}
+                started_fetch = True
+        if started_fetch:
+            def _init_fetch():
+                global _job_state
+                try:
+                    res = do_fetch(ch, fetch_limit=WORKER_BATCH_LIMIT)
+                except Exception as e:
+                    res = {"ok": False, "new": 0, "error": str(e)}
+                with _job_lock:
+                    _job_state = {"running": False, "channel": ch, "started": 0,
+                                  "done": 0, "total": 0, "detail": "", "result": res}
+            threading.Thread(target=_init_fetch, daemon=True).start()
+
+    if is_json:
+        return jsonify({"ok": True, "channel": ch, "title": title,
+                        "channels": channels, "started_fetch": started_fetch})
+    flash(f"✅ کانال @{ch} ({title}) اضافه شد و بکاپ ابری به‌روزرسانی شد."
+          + (" دریافت اولیه در پس‌زمینه شروع شد." if started_fetch else ""))
+    return redirect(url_for("admin"))
+
+
+@app.route("/admin/channels/remove", methods=["POST"])
+def admin_channel_remove():
+    """حذف یک کانال از لیست دریافت خودکار (داده‌های آرشیوشده قبلی حفظ می‌شوند)."""
+    r = require_admin()
+    if r:
+        return (jsonify({"ok": False, "error": "unauthorized"}), 401) if request.is_json else r
+    is_json = request.is_json
+    data = request.get_json(silent=True) if is_json else request.form
+    ch = tg_client.normalize_channel(data.get("channel") or "")
+    s = store.get_settings()
+    channels = list(s.get("channels") or [])
+    new_channels = [c for c in channels if c.lower() != ch.lower()]
+    if len(new_channels) == len(channels):
+        err = f"کانال @{ch} در لیست پیدا نشد."
+        return (jsonify({"ok": False, "error": err}), 404) if is_json else (flash(err) or redirect(url_for("admin")))
+
+    store.save_settings({"channels": new_channels})
+    _sync_state_async("channel_remove")
+    _log("channels", f"کانال @{ch} از لیست دریافت حذف شد", "warn")
+    if is_json:
+        return jsonify({"ok": True, "removed": ch, "channels": new_channels})
+    flash(f"کانال @{ch} از لیست دریافت حذف شد ✓")
     return redirect(url_for("admin"))
 
 
@@ -1847,14 +1949,23 @@ def _collect_channel_products(channel: str) -> list:
 
 @app.route("/admin/stats")
 def admin_stats():
-    """آمار تحلیلی کامل برای داشبورد حرفه‌ای (پوشش AI، پوشش پاک‌سازی زیپ، نمودار دسته‌بندی و فعالیت روزانه)."""
+    """آمار تحلیلی کامل برای داشبورد حرفه‌ای (پشتیبانی از channel=all یا یک کانال مشخص)."""
     r = require_admin()
     if r:
         return jsonify({"ok": False, "error": "unauthorized"}), 401
     s = store.get_settings()
-    channels = s.get("channels", [])
-    ch = (request.args.get("channel") or (channels[0] if channels else "morozprintm")).strip().lstrip("@")
-    msgs = store.get_messages(ch, 10**9)
+    channels = list(s.get("channels") or [])
+    req_ch = (request.args.get("channel") or "all").strip().lstrip("@")
+    target_channels = channels if (not req_ch or req_ch.lower() == "all") else [req_ch]
+    if not target_channels:
+        target_channels = ["morozprintm"]
+
+    msgs = []
+    cards = []
+    for ch in target_channels:
+        msgs.extend(store.get_messages(ch, 10**9))
+        cards.extend(_collect_channel_products(ch))
+
     total_msgs = len(msgs)
     total_media = sum(1 for m in msgs if m.get("media_url"))
     ai_gen = sum(1 for m in msgs if m.get("ai_status") == "generated")
@@ -1863,10 +1974,9 @@ def admin_stats():
         1 for m in file_msgs
         if m.get("archive_cleaned") or archive_cleaner.is_already_branded_zip(m.get("media_name") or "")
     )
-    cards = _collect_channel_products(ch)
     cat_counts = Counter(c["category"] for c in cards).most_common(8)
 
-    # توزیع پست‌ها در ۱۴ روز اخیر
+    # توزیع پست‌ها در ۱۲ روز اخیر
     day_counts = Counter()
     for m in msgs:
         d = (m.get("date") or "")[:10]
@@ -1877,7 +1987,8 @@ def admin_stats():
     pub = current_pub_cfg()
     return jsonify({
         "ok": True,
-        "channel": ch,
+        "channel": req_ch or "all",
+        "channels": channels,
         "total_messages": total_msgs,
         "total_media": total_media,
         "total_products": len(cards),
@@ -1920,17 +2031,26 @@ def admin_logs():
 
 @app.route("/admin/products")
 def admin_products_list():
-    """لیست صفحه‌بندی‌شده و قابل جستجو از محصولات برای مدیریت و ویرایش مستقیم در پنل."""
+    """لیست صفحه‌بندی‌شده و قابل جستجو از محصولات (پشتیبانی از channel=all یا یک کانال مشخص)."""
     r = require_admin()
     if r:
         return jsonify({"ok": False, "error": "unauthorized"}), 401
-    ch = (request.args.get("channel") or _default_channel()).strip().lstrip("@")
+    channels = list(store.get_settings().get("channels") or [])
+    req_ch = (request.args.get("channel") or "all").strip().lstrip("@")
+    target_channels = channels if (not req_ch or req_ch.lower() == "all") else [req_ch]
+    if not target_channels:
+        target_channels = ["morozprintm"]
+
     q = (request.args.get("q") or "").strip().lower()
     flt = (request.args.get("filter") or "all").strip().lower()
     page = max(1, int(request.args.get("page", 1) or 1))
     per_page = min(50, max(6, int(request.args.get("per_page", 18) or 18)))
 
-    cards = _collect_channel_products(ch)
+    cards = []
+    for ch in target_channels:
+        cards.extend(_collect_channel_products(ch))
+    cards.sort(key=lambda x: (x["date"] or "", x["newest_id"]), reverse=True)
+
     out = []
     for c in cards:
         if flt == "ai" and not c["ai_generated"]:
@@ -1942,7 +2062,7 @@ def admin_products_list():
         if flt == "uncleaned" and (c["archive_cleaned"] or not c["file_url"]):
             continue
         if q:
-            hay = f"{c['title']} {c['description']} {c['folder']} {c['file_name']} {' '.join(c['tags'])} {c['newest_id']}".lower()
+            hay = f"{c['channel']} {c['title']} {c['description']} {c['folder']} {c['file_name']} {' '.join(c['tags'])} {c['newest_id']}".lower()
             if q not in hay:
                 continue
         out.append(c)
@@ -1952,7 +2072,7 @@ def admin_products_list():
     page = min(page, pages)
     slice_items = out[(page - 1) * per_page: page * per_page]
     return jsonify({
-        "ok": True, "channel": ch, "total": total, "page": page, "pages": pages,
+        "ok": True, "channel": req_ch or "all", "total": total, "page": page, "pages": pages,
         "items": slice_items,
     })
 
