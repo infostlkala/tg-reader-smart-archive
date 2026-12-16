@@ -309,25 +309,20 @@ def enrich_message(msg: dict, channel: str) -> dict:
         msg["ai_status"] = "fallback"
         return msg
     try:
-        prompt = (
-            "برای آرشیو فایل‌های یک کانال تلگرام، از اطلاعات زیر متادیتا بساز. "
-            "فقط JSON معتبر با کلیدهای title (عنوان فارسی کوتاه و دقیق)، "
-            "description (توضیح فارسی کوتاه)، category (یکی از مدل سه‌بعدی، "
-            "تصویر، ویدئو، صوت، سند، نرم‌افزار، آرشیو، سایر) و tags (آرایه رشته‌ای فارسی) برگردان. "
-            "چیزی را که از داده‌ها معلوم نیست جعل نکن.\n"
-            + json.dumps({"channel": channel, "message": text_body,
-                          "filename": filename, "media_type": msg.get("has_media")},
-                         ensure_ascii=False)
+        prompt = products.build_retail_product_prompt(
+            caption=text_body,
+            filename=filename,
+            include_folder=False,
         )
         response = requests.post(
             cfg["base_url"] + "/chat/completions",
             headers={"Authorization": "Bearer " + cfg["api_key"],
                      "Content-Type": "application/json",
                      "User-Agent": products.AI_USER_AGENT},
-            json={"model": cfg["model"], "temperature": 0.2,
-                  "messages": [{"role": "system", "content": "Return only valid JSON."},
+            json={"model": cfg["model"], "temperature": 0.35,
+                  "messages": [{"role": "system", "content": products.RETAIL_SYSTEM_PROMPT},
                                {"role": "user", "content": prompt}]},
-            timeout=35)
+            timeout=45)
         response.raise_for_status()
         content = response.json()["choices"][0]["message"]["content"]
         data = products.extract_json(content)
@@ -1775,15 +1770,11 @@ def _group_products_job(channel: str, only_ungrouped: bool = False,
             if ai_ok and not ai_auth_broken and need_ai_meta and (cap is not None or zip_name):
                 try:
                     meta = products._call_ai(
-                        "Caption/filename of a 3D-printing product post (Russian/Persian). "
-                        "Return ONLY valid JSON: {\"folder_name\": \"english-slug\", "
-                        "\"title\": \"عنوان فارسی کوتاه و دقیق\", "
-                        "\"description\": \"توضیح فارسی ۱-۲ جمله‌ای\", "
-                        "\"category\": \"مدل سه‌بعدی\", "
-                        "\"tags\": [\"تگ فارسی\"]}. Input: "
-                        + json.dumps({"caption": (cap.get("text") or "")[:500] if cap else "",
-                                      "filename": zip_name or None},
-                                     ensure_ascii=False),
+                        products.build_retail_product_prompt(
+                            caption=(cap.get("text") or "") if cap else "",
+                            filename=zip_name or folder,
+                            include_folder=True,
+                        ),
                         _ai["base_url"], _ai["api_key"], _ai["model"])
                     if not already_grouped:
                         folder = products._slug(str(meta.get("folder_name") or ""), folder)
@@ -2322,13 +2313,11 @@ def admin_product_ai_enrich():
     zip_name = (file_m.get("media_name") or "") if file_m else ""
     try:
         meta = products._call_ai(
-            "Caption/filename of a 3D-printing product post (Russian/English/Persian). "
-            "Return ONLY valid JSON: {\"title\": \"عنوان فارسی کوتاه و دقیق\", "
-            "\"description\": \"توضیح فارسی ۱-۲ جمله‌ای\", "
-            "\"category\": \"مدل سه‌بعدی\", "
-            "\"tags\": [\"۳ تا ۵ تگ فارسی\"]}. Input: "
-            + json.dumps({"caption": (cap.get("text") or "")[:600] if cap else "",
-                          "filename": zip_name or folder}, ensure_ascii=False),
+            products.build_retail_product_prompt(
+                caption=(cap.get("text") or "") if cap else "",
+                filename=zip_name or folder,
+                include_folder=False,
+            ),
             _ai["base_url"], _ai["api_key"], _ai["model"])
     except Exception as e:
         _log("product-ai", f"{folder} failed: {str(e)[:120]}", "err")
@@ -2339,7 +2328,7 @@ def admin_product_ai_enrich():
         if meta.get("title"):
             m["title"] = str(meta["title"])[:200]
         if meta.get("description"):
-            m["description"] = str(meta["description"])[:1500]
+            m["description"] = str(meta["description"])[:2500]
         if meta.get("category"):
             m["category"] = str(meta["category"])[:80]
         if isinstance(meta.get("tags"), list) and meta["tags"]:
@@ -2354,6 +2343,114 @@ def admin_product_ai_enrich():
         publisher.post_metadata_batch(payloads, pub, chunk_size=30)
     _log("product-ai", f"@{ch}/{folder} -> {meta.get('title', '')[:45]}", "ok")
     return jsonify({"ok": True, "meta": meta})
+
+
+@app.route("/admin/ai-rewrite", methods=["POST"])
+def admin_ai_rewrite():
+    """بازنویسی گروهی عنوان و توضیحات فروشگاهی محصولات با AI (با امکان توقف/لغو و همگام‌سازی فوری با سایت)."""
+    r = require_admin()
+    if r:
+        return r
+    channel = (request.form.get("channel") or _default_channel()).strip().lstrip("@")
+    force = (request.form.get("force") or "").strip().lower() in ("1", "true", "all")
+    raw_limit = int(request.form.get("limit", 0) or 0)
+    limit = 10**9 if raw_limit <= 0 else min(raw_limit, 2000)
+
+    _ai = ai_cfg()
+    if not (_ai["base_url"] and _ai["api_key"] and _ai["model"]):
+        flash("❌ ابتدا در تب «هوش مصنوعی» کلید API معتبر ذخیره کنید.")
+        return redirect(url_for("admin"))
+
+    jid = _job_try_start(channel + " (ai-rewrite)", detail=f"تولید محتوای فروشگاهی @{channel}")
+    if not jid:
+        return redirect(url_for("admin", result="fetch_err=یک کار در حال اجراست؛ می‌توانید آن را متوقف کنید یا کمی صبر کنید."))
+
+    def job():
+        pub_cfg = current_pub_cfg()
+        can_pub = publisher.publish_enabled(pub_cfg)
+        all_msgs = store.get_messages(channel, 10**9)
+        by_folder = {}
+        for m in all_msgs:
+            pf = (m.get("product_folder") or "").strip()
+            if pf and m.get("media_url"):
+                by_folder.setdefault(pf, []).append(m)
+
+        targets = []
+        for pf, members in by_folder.items():
+            already_ai = any(m.get("ai_status") == "generated" for m in members)
+            if already_ai and not force:
+                continue
+            targets.append((pf, members))
+            if len(targets) >= limit:
+                break
+
+        done_cnt = fail_cnt = 0
+        cancelled = False
+        auth_err = ""
+
+        for idx, (pf, members) in enumerate(targets, 1):
+            if _job_cancelled(jid):
+                cancelled = True
+                break
+            _job_progress(idx - 1, len(targets), f"AI: {pf[:45]}", jid=jid)
+            cap = next((m for m in members if (m.get("text") or "").strip()), None)
+            file_m = next((m for m in members if products.is_file_post(m)), None)
+            zip_name = (file_m.get("media_name") or "") if file_m else ""
+            try:
+                meta = products._call_ai(
+                    products.build_retail_product_prompt(
+                        caption=(cap.get("text") or "") if cap else "",
+                        filename=zip_name or pf,
+                        include_folder=False,
+                    ),
+                    _ai["base_url"], _ai["api_key"], _ai["model"],
+                )
+                payloads = []
+                for m in members:
+                    if meta.get("title"):
+                        m["title"] = str(meta["title"])[:200]
+                    if meta.get("description"):
+                        m["description"] = str(meta["description"])[:2500]
+                    if meta.get("category"):
+                        m["category"] = str(meta["category"])[:80]
+                    if isinstance(meta.get("tags"), list) and meta["tags"]:
+                        m["tags"] = [str(x)[:50] for x in meta["tags"][:12]]
+                    m["ai_status"] = "generated"
+                    m.pop("ai_error", None)
+                    payloads.append(publisher.build_payload(m, channel=channel))
+                store.upsert_messages(channel, members)
+                if can_pub:
+                    publisher.post_metadata_batch(payloads, pub_cfg, chunk_size=30)
+                done_cnt += 1
+                _log("ai-rewrite", f"@{channel}/{pf} -> {str(meta.get('title', ''))[:45]}", "ok")
+                _job_progress(idx, len(targets), f"✓ {str(meta.get('title', pf))[:45]}", jid=jid)
+            except Exception as e:
+                fail_cnt += 1
+                es = str(e)
+                _log("ai-rewrite", f"@{channel}/{pf} err: {es[:120]}", "err")
+                if "401" in es or "403" in es:
+                    auth_err = "کلید API هوش مصنوعی نامعتبر است (401/403)."
+                    break
+
+        if auth_err:
+            _job_finish(jid, channel, {"ok": False, "error": auth_err, "ai_generated": done_cnt})
+            return
+        if cancelled:
+            _log("ai-rewrite", f"@{channel}: متوقف شد ({done_cnt}/{len(targets)})", "warn")
+            _job_finish(jid, channel, {
+                "ok": False, "cancelled": True, "ai_generated": done_cnt,
+                "error": f"تولید محتوای AI متوقف شد ({done_cnt} از {len(targets)} محصول پیش از توقف بروزرسانی شد).",
+            })
+            return
+        _job_finish(jid, channel, {
+            "ok": fail_cnt == 0 or done_cnt > 0,
+            "new": len(targets), "published": done_cnt, "ai_generated": done_cnt,
+            "failed": fail_cnt,
+        })
+
+    threading.Thread(target=job, daemon=True).start()
+    flash(f"تولید محتوای فروشگاهی با AI برای @{channel} شروع شد؛ پیشرفت را از «وضعیت کار پس‌زمینه» ببینید.")
+    return redirect(url_for("admin"))
 
 
 @app.route("/admin/toggle-live", methods=["POST"])

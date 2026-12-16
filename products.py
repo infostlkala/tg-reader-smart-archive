@@ -90,12 +90,62 @@ def slug_from_caption(caption: str, fallback: str) -> str:
     return _slug(cleaned, fallback)
 
 
+RETAIL_CATEGORIES = (
+    "دکوراسیون",
+    "لوازم دیجیتال",
+    "خودرو",
+    "ابزار و قطعات",
+    "هدیه",
+    "اسباب‌بازی و فیگور",
+    "آشپزخانه",
+    "گلدان و اکسسوری",
+    "قطعات کاربردی",
+    "صنعتی",
+)
+
+RETAIL_SYSTEM_PROMPT = (
+    "تو نویسنده حرفه‌ای محتوای فروشگاه آنلاین کالاهای فیزیکی (مانند دیجی‌کالا) به زبان فارسی هستی. "
+    "فقط JSON معتبر برگردان و هیچ متن اضافه‌ای خارج از JSON ننویس."
+)
+
+
+def build_retail_product_prompt(caption: str = "", filename: str = "",
+                                include_folder: bool = True) -> str:
+    """پرامپت استاندارد تولید عنوان و توضیحات کامل فروشگاهی (محصول فیزیکی آماده فروش، بدون هیچ پارامتر پرینت/ساخت)."""
+    cats = " | ".join(RETAIL_CATEGORIES)
+    folder_field = '"folder_name": "short-english-slug", ' if include_folder else ""
+    rules = (
+        "بر اساس عنوان/نام فایل/متن ورودی (که ممکن است روسی، انگلیسی یا فارسی باشد)، "
+        "محتوای کامل و جذاب برای یک «محصول فیزیکی آماده فروش» در فروشگاه اینترنتی تولید کن.\n"
+        "قوانین بسیار مهم (الزامی):\n"
+        "1. لحن متن باید کاملاً شبیه یک کالای فیزیکی آماده خرید و ارسال باشد.\n"
+        "2. مطلقاً هیچ اشاره‌ای به پرینتر سه‌بعدی، چاپ سه‌بعدی، مدل سه‌بعدی، فایل STL/ZIP/3MF، دانلود فایل، "
+        "پارامترهای ساخت و پرینت (مانند نازل، ضخامت لایه، اینفیل، infill، ساپورت، supports، فیلامنت، PLA/PETG/ABS، "
+        "دما، بستر، اسلایسر، زمان چاپ) نکن! اگر در متن ورودی چنین اطلاعات فنی ساخت وجود داشت، آن‌ها را کاملاً حذف و نادیده بگیر.\n"
+        "3. عنوان (title): فارسی، طبیعی، کوتاه، دقیق و مناسب فروشگاه (۴ تا ۹ کلمه) — بدون پسوند فایل، بدون کلمات «مدل/فایل/پرینت»، بدون نام کانال.\n"
+        "4. توضیحات (description): کامل، روان، حرفه‌ای و فروشگاهی (۳ تا ۵ جمله در دو پاراگراف کوتاه یا شامل معرفی محصول، "
+        "ظاهر و طراحی، کاربردهای روزمره، مزایا و مناسب بودن برای استفاده شخصی یا هدیه؛ حدود ۳۵۰ تا ۷۵۰ کاراکتر).\n"
+        f"5. دسته‌بندی (category): دقیقاً یکی از این گزینه‌ها باشد: {cats}\n"
+        "6. تگ‌ها (tags): آرایه‌ای از ۴ تا ۶ تگ فارسی فروشگاهی و مرتبط با خود کالا (بدون تگ‌های فنی ساخت یا پرینت).\n"
+        f"فقط JSON معتبر با این ساختار برگردان: {{{folder_field}"
+        '"title": "...", "description": "...", "category": "...", "tags": ["..."]}\n'
+        "اطلاعات ورودی:\n"
+    )
+    payload = {"caption": (caption or "")[:700], "filename": filename or None}
+    return rules + json.dumps(payload, ensure_ascii=False)
+
+
 VISION_PROMPT = (
-    "This image (or video frame) is a product from a 3D-printing Telegram "
-    "channel. Analyze it visually and return ONLY valid JSON: "
-    '{"title": "عنوان فارسی کوتاه و دقیق محصول", '
-    '"description": "توضیح فارسی ۱-۲ جمله‌ای از ظاهر و کاربرد محصول", '
-    '"tags": ["۳ تا ۶ تگ فارسی"]}. Only describe what you actually see.'
+    "این تصویر مربوط به یک کالای فیزیکی آماده فروش در فروشگاه اینترنتی است. "
+    "با تحلیل دقیق ظاهر کالا در تصویر، عنوان و توضیحات کامل فروشگاهی به زبان فارسی بنویس.\n"
+    "قوانین الزامی:\n"
+    "1. کالا را طوری معرفی کن که یک محصول فیزیکی آماده خرید و ارسال است.\n"
+    "2. مطلقاً هیچ اشاره‌ای به پرینتر سه‌بعدی، چاپ سه‌بعدی، مدل سه‌بعدی، فایل STL/ZIP، فیلامنت یا روش ساخت نکن.\n"
+    "3. عنوان (title): فارسی، جذاب و فروشگاهی (۴ تا ۹ کلمه).\n"
+    "4. توضیحات (description): کامل و فروشگاهی (۳ تا ۵ جمله درباره ظاهر، طراحی، کاربرد در خانه/میز کار و مزایای محصول؛ ۳۵۰ تا ۷۵۰ کاراکتر).\n"
+    "5. دسته‌بندی (category): دقیقاً یکی از: " + " | ".join(RETAIL_CATEGORIES) + "\n"
+    "6. تگ‌ها (tags): ۴ تا ۶ تگ فارسی مرتبط با خود کالا.\n"
+    'فقط JSON معتبر برگردان: {"title": "...", "description": "...", "category": "...", "tags": ["..."]}.'
 )
 
 
@@ -186,20 +236,22 @@ def time_batches(msgs: list, gap_seconds: float = 120) -> list:
 
 
 MATCH_PROMPT = (
-    "A Telegram 3D-printing channel posted this batch: several caption posts "
-    "(product intros, may include non-product announcements like giveaways) "
-    "and several file posts (zip/stl). Match each file to its product caption "
-    "by name similarity. Announcements with no matching file become their own "
-    "group. Return ONLY valid JSON: {\"groups\": [{\"caption_id\": int|null, "
+    "A Telegram channel posted this batch: product captions and archive files (zip/stl). "
+    "Match each file to its product caption by similarity. Announcements with no matching file become their own group. "
+    "Write Persian e-commerce title and full retail product description (3-5 sentences) AS IF EACH ITEM IS A READY-TO-SELL PHYSICAL PRODUCT. "
+    "NEVER mention 3D printing, STL/ZIP files, infill, layer height, supports, nozzle, filament, PLA/PETG, or manufacturing parameters. "
+    "Category must be strictly one of: " + " | ".join(RETAIL_CATEGORIES) + ". "
+    "Return ONLY valid JSON: {\"groups\": [{\"caption_id\": int|null, "
     "\"caption_text\": str, \"file_ids\": [int], \"folder_name\": \"english-slug\", "
-    "\"title\": \"عنوان فارسی\", \"description\": \"توضیح فارسی کوتاه\", "
-    "\"tags\": [\"تگ\"], \"category\": \"مدل سه‌بعدی|تصویر|ویدئو|سند|آرشیو|سایر\"}]}. "
+    "\"title\": \"عنوان فروشگاهی فارسی\", \"description\": \"توضیحات کامل فروشگاهی فارسی بدون اصطلاحات ساخت\", "
+    "\"tags\": [\"تگ فارسی\"], \"category\": \"...\"}]}. "
     "Every file id and every caption id must appear exactly once. Batch JSON:\n{payload}\n"
 )
 
 
 def _call_ai(prompt: str, base_url: str, api_key: str, model: str,
-             fallback_models: list | None = None) -> dict:
+             fallback_models: list | None = None,
+             temperature: float = 0.35) -> dict:
     import requests
     extras = fallback_models if fallback_models is not None else _default_fallback_models()
     models = [m for m in ([model] + [x for x in extras if x != model]) if m]
@@ -212,9 +264,9 @@ def _call_ai(prompt: str, base_url: str, api_key: str, model: str,
                               headers={"Authorization": "Bearer " + api_key,
                                        "Content-Type": "application/json",
                                        "User-Agent": AI_USER_AGENT},
-                              json={"model": mdl, "temperature": 0.1,
+                              json={"model": mdl, "temperature": temperature,
                                     "messages": [{"role": "system",
-                                                  "content": "Return only valid JSON."},
+                                                  "content": RETAIL_SYSTEM_PROMPT},
                                                  {"role": "user", "content": prompt}]},
                               timeout=90)
             if r.status_code in (401, 403):
@@ -333,13 +385,11 @@ def name_batch(batch: list, base_url: str, api_key: str, model: str,
         if cap_text and (base_url and api_key and model):
             try:
                 meta = _call_ai(
-                    "Caption of a 3D-printing product post (Russian/Persian). "
-                    "Return ONLY valid JSON: {\"folder_name\": \"english-slug\", "
-                    "\"title\": \"عنوان فارسی\", \"description\": \"توضیح فارسی\", "
-                    "\"tags\": [\"تگ\"], \"category\": \"...\"}. Caption:\n"
-                    + json.dumps({"caption": cap_text[:500],
-                                  "filename": first_file.get("media_name") if first_file else None},
-                                 ensure_ascii=False),
+                    build_retail_product_prompt(
+                        caption=cap_text[:700],
+                        filename=first_file.get("media_name") if first_file else "",
+                        include_folder=True,
+                    ),
                     base_url, api_key, model, fallback_models)
                 groups[0].update({
                     "folder_name": _slug(str(meta.get("folder_name") or ""), fallback),
