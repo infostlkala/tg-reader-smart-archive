@@ -74,6 +74,14 @@ class Store:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_category ON messages(category)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(date)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(channel)")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS deleted_folders (
+                    channel TEXT NOT NULL,
+                    product_folder TEXT NOT NULL,
+                    deleted_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY(channel, product_folder)
+                )
+            """)
         # مهاجرت یک‌باره پیام‌های JSON نسخه قبلی به SQLite، بدون حذف فایل‌های قدیمی.
         try:
             for filename in os.listdir(self.msg_dir):
@@ -148,9 +156,20 @@ class Store:
                             [ch] + chunk,
                         ).fetchall()
                         existing_ids.update(r["message_id"] for r in rows)
+                deleted_folders = set()
+                try:
+                    d_rows = conn.execute(
+                        "SELECT product_folder FROM deleted_folders WHERE channel=?", (ch,)
+                    ).fetchall()
+                    deleted_folders = {str(r["product_folder"]) for r in d_rows if r["product_folder"]}
+                except Exception:
+                    deleted_folders = set()
                 for m in msgs:
                     mid = str(m.get("id")) if m.get("id") is not None else ""
                     if not mid:
+                        continue
+                    pf = str(m.get("product_folder") or "").strip()
+                    if pf and pf in deleted_folders:
                         continue
                     if mid not in existing_ids:
                         new_count += 1
@@ -268,3 +287,74 @@ class Store:
             except Exception:
                 msgs = self.get_messages(channel, limit=1)
                 return int(msgs[0]["id"]) if msgs else None
+
+    def update_product_folder(
+        self,
+        channel: str,
+        product_folder: str,
+        title: str = "",
+        description: str = "",
+        category: str = "",
+        tags: list | None = None,
+    ) -> int:
+        """به‌روزرسانی عنوان/توضیحات/دسته/تگ تمام پیام‌های یک محصول هنگام ویرایش از پنل فروشگاه."""
+        ch = str(channel).strip().lstrip("@")
+        pf = str(product_folder).strip()
+        if not ch or not pf:
+            return 0
+        with self._lock:
+            affected = 0
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT message_id, payload_json FROM messages "
+                    "WHERE channel=? AND json_extract(payload_json, '$.product_folder')=?",
+                    (ch, pf),
+                ).fetchall()
+                for row in rows:
+                    try:
+                        payload = json.loads(row["payload_json"])
+                    except Exception:
+                        payload = {}
+                    if not isinstance(payload, dict):
+                        continue
+                    if title:
+                        payload["title"] = title
+                    if description:
+                        payload["description"] = description
+                    if category:
+                        payload["category"] = category
+                    if isinstance(tags, list):
+                        payload["tags"] = tags
+                    payload["ai_status"] = "generated"
+                    conn.execute(
+                        "UPDATE messages SET title=?, description=?, category=?, payload_json=?, updated_at=CURRENT_TIMESTAMP "
+                        "WHERE channel=? AND message_id=?",
+                        (
+                            payload.get("title") or title,
+                            payload.get("description") or description,
+                            payload.get("category") or category,
+                            json.dumps(payload, ensure_ascii=False),
+                            ch,
+                            row["message_id"],
+                        ),
+                    )
+                    affected += 1
+            return affected
+
+    def delete_product_folder(self, channel: str, product_folder: str) -> int:
+        """حذف کامل تمام پیام‌های یک محصول و ثبت در لیست سیاه تا در همگام‌سازی مجدد برنگردد."""
+        ch = str(channel).strip().lstrip("@")
+        pf = str(product_folder).strip()
+        if not ch or not pf:
+            return 0
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO deleted_folders (channel, product_folder) VALUES (?, ?)",
+                    (ch, pf),
+                )
+                cur = conn.execute(
+                    "DELETE FROM messages WHERE channel=? AND json_extract(payload_json, '$.product_folder')=?",
+                    (ch, pf),
+                )
+                return cur.rowcount or 0

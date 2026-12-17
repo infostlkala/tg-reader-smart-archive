@@ -846,6 +846,42 @@ def api_messages(channel):
                     "messages": store.get_messages(channel, limit)})
 
 
+@app.route("/api/sync-from-store", methods=["POST"])
+def api_sync_from_store():
+    """همگام‌سازی دوطرفه ویرایش/حذف محصول از سایت stlkala.com به سرور تلگرام."""
+    pub_cfg = current_pub_cfg()
+    expected = (
+        (pub_cfg.get("publish_secret") or "").strip()
+        or os.environ.get("PUBLISH_SECRET", "").strip()
+        or os.environ.get("SYNC_SECRET", "").strip()
+    )
+    provided = (request.headers.get("X-Sync-Secret") or "").strip()
+    if not expected or not provided or not hmac.compare_digest(expected, provided):
+        return jsonify({"ok": False, "error": "unauthorized"}), 403
+
+    data = request.get_json(silent=True) or {}
+    act = str(data.get("action") or "").strip()
+    channel = str(data.get("channel") or "").strip().lstrip("@")
+    folder = str(data.get("product_folder") or "").strip()
+    if not channel or not folder:
+        return jsonify({"ok": False, "error": "channel and product_folder required"}), 400
+
+    if act == "delete":
+        affected = store.delete_product_folder(channel, folder)
+        return jsonify({"ok": True, "action": "delete", "affected": affected})
+    if act == "update":
+        affected = store.update_product_folder(
+            channel,
+            folder,
+            title=str(data.get("title") or "").strip(),
+            description=str(data.get("description") or "").strip(),
+            category=str(data.get("category") or "").strip(),
+            tags=data.get("tags") if isinstance(data.get("tags"), list) else None,
+        )
+        return jsonify({"ok": True, "action": "update", "affected": affected})
+    return jsonify({"ok": False, "error": "invalid action"}), 400
+
+
 # ---------- ورود ادمین ----------
 @app.route("/health")
 def health_check():
