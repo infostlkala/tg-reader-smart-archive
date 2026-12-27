@@ -567,6 +567,31 @@ table.pro tr:hover td { background: rgba(148, 163, 184, .04); }
           </div>
         </div>
 
+        <!-- کارت وضعیت استخراج تدریجی تاریخچه کانال (محصول-به-محصول) -->
+        <div class="card" id="backfill-card" style="margin-bottom:16px;">
+          <div class="card-head" style="margin-bottom:8px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <h2>🕰 وضعیت استخراج تاریخچه کانال (محصول به محصول)</h2>
+              <span class="badge b-blue" id="bf-badge">در حال بررسی...</span>
+            </div>
+            <span class="muted" id="bf-time" style="font-size:12px;">—</span>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;font-size:12.5px;">
+            <div style="background:rgba(15,23,42,.45);border:1px solid var(--border);border-radius:10px;padding:9px 12px;">
+              <div class="muted" style="font-size:11px;">کانال و مرز فعلی</div>
+              <div id="bf-channel" style="font-weight:700;margin-top:3px;">—</div>
+            </div>
+            <div style="background:rgba(15,23,42,.45);border:1px solid var(--border);border-radius:10px;padding:9px 12px;">
+              <div class="muted" style="font-size:11px;">آخرین محصول استخراج‌شده</div>
+              <div id="bf-last-product" style="font-weight:700;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">—</div>
+            </div>
+            <div style="background:rgba(15,23,42,.45);border:1px solid var(--border);border-radius:10px;padding:9px 12px;">
+              <div class="muted" style="font-size:11px;">تعداد استخراج در این نشست</div>
+              <div id="bf-total" style="font-weight:700;margin-top:3px;">۰ محصول</div>
+            </div>
+          </div>
+        </div>
+
         <div class="grid-2">
           <div class="card">
             <div class="card-head">
@@ -1166,6 +1191,39 @@ async function checkJob() {
   try {
     const r = await fetch('{{ url_for("admin_job_status") }}', {cache:'no-store'});
     const d = await r.json();
+    if (d.idle_backfill) {
+      const bf = d.idle_backfill;
+      const bfBadge = document.getElementById('bf-badge');
+      const bfCh = document.getElementById('bf-channel');
+      const bfProd = document.getElementById('bf-last-product');
+      const bfTot = document.getElementById('bf-total');
+      const bfTime = document.getElementById('bf-time');
+      if (bfBadge) {
+        const phaseMap = {
+          fetching: ['در حال دریافت محصول از تاریخچه...', 'b-blue'],
+          publishing: ['در حال انتشار فایل‌های محصول...', 'b-amber'],
+          grouping: ['در حال گروه‌بندی و ساخت محصول...', 'b-amber'],
+          exhausted: ['تاریخچه کانال کامل است', 'b-green'],
+          error: ['خطا: ' + (bf.last_error || ''), 'b-red'],
+          idle: [bf.enabled ? 'آماده (در انتظار بیکاری)' : 'غیرفعال', bf.enabled ? 'b-green' : 'b-gray'],
+        };
+        const [lbl, cls] = phaseMap[bf.phase] || ['آماده', 'b-gray'];
+        bfBadge.textContent = lbl;
+        bfBadge.className = 'badge ' + cls;
+      }
+      if (bfCh) {
+        bfCh.textContent = (bf.channel ? '@' + bf.channel : '—') + (bf.current_oldest_id ? ` (تا پیام #${bf.current_oldest_id})` : '');
+      }
+      if (bfProd) {
+        bfProd.textContent = bf.last_product_title ? `${bf.last_product_title} (${bf.last_product_msgs || 0} پیام)` : 'هنوز موردی استخراج نشده';
+      }
+      if (bfTot) {
+        bfTot.textContent = `${bf.total_products_extracted || 0} محصول`;
+      }
+      if (bfTime) {
+        bfTime.textContent = bf.last_run_at ? `آخرین اجرا: ${bf.last_run_at}` : 'در انتظار اولین اجرا';
+      }
+    }
     if (d.running) {
       const pct = d.percent != null ? d.percent : Math.min((d.elapsed / 300) * 100, 95);
       const cancelling = !!d.cancelling;

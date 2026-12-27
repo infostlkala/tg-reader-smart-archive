@@ -515,57 +515,137 @@ def do_fetch(channel: str, full_history: bool = False,
         return {"ok": False, "new": 0, "error": str(e)}
 
 
+_idle_backfill_lock = threading.Lock()
+_idle_backfill_state = {
+    "active": False,
+    "channel": "",
+    "phase": "idle",
+    "current_oldest_id": None,
+    "last_product_title": "",
+    "last_product_msgs": 0,
+    "total_products_extracted": 0,
+    "last_run_at": "",
+    "last_error": "",
+}
+
+
+def _set_backfill_state(**kw):
+    with _idle_backfill_lock:
+        _idle_backfill_state.update(kw)
+
+
+def _get_backfill_state() -> dict:
+    s = store.get_settings()
+    with _idle_backfill_lock:
+        st = dict(_idle_backfill_state)
+    st["enabled"] = bool(s.get("idle_history_backfill", True))
+    st["exhausted_channels"] = dict(s.get("backfill_exhausted") or {})
+    return st
+
+
 def do_idle_history_backfill_step(channel: str) -> dict:
-    """تکمیل تدریجی تاریخچه قدیمی‌تر کانال در زمان بیکاری (وقتی هیچ پست جدیدی نیامده).
-    پیام‌های از قبل ثبت‌شده و پوشه‌های حذف‌شده کاملاً نادیده گرفته می‌شوند تا محصول تکراری ساخته نشود."""
+    """تکمیل تدریجی تاریخچه کانال به صورت محصول-به-محصول در زمان بیکاری:
+    هر بار دقیقاً یک محصول کامل (از فایل زیپ/مدل تا قبل از فایل محصول قدیمی‌تر) را استخراج،
+    منتشر و گروه‌بندی می‌کند و سپس سراغ محصول بعدی می‌رود."""
     s = store.get_settings()
     engine = s.get("engine", "telethon")
     exhausted_map = dict(s.get("backfill_exhausted") or {})
     if exhausted_map.get(channel):
+        _set_backfill_state(active=False, channel=channel, phase="exhausted")
         return {"ok": True, "new": 0, "exhausted": True}
 
     oldest = store.oldest_id(channel)
     if oldest is None:
-        # کانال هنوز هیچ پیامی ندارد؛ دریافت اولیه با do_fetch انجام می‌شود
         return do_fetch(channel, fetch_limit=min(20, int(s.get("idle_backfill_batch", 20) or 20)))
     if int(oldest) <= 1:
         exhausted_map[channel] = True
         store.save_settings({"backfill_exhausted": exhausted_map})
+        _set_backfill_state(active=False, channel=channel, phase="exhausted", current_oldest_id=int(oldest))
         return {"ok": True, "new": 0, "exhausted": True}
 
-    batch_limit = max(5, min(40, int(s.get("idle_backfill_batch", 20) or 20)))
     pub_cfg = current_pub_cfg()
     do_publish = publisher.publish_enabled(pub_cfg)
     media_root = MEDIA_TMP_ROOT if do_publish else os.path.join(DATA_DIR, "media")
+    _set_backfill_state(
+        active=True,
+        channel=channel,
+        phase="fetching",
+        current_oldest_id=int(oldest),
+        last_error="",
+        last_run_at=time.strftime("%H:%M:%S"),
+    )
 
     try:
-        if engine == "telethon":
-            api_id = int(API_ID_ENV or s.get("api_id", "") or 0)
-            api_hash = API_HASH_ENV or s.get("api_hash", "")
-            sess = TG_SESSION_ENV or s.get("tg_session", "")
-            if not (api_id and api_hash and sess):
-                return {"ok": False, "new": 0, "error": "telegram_not_configured"}
-            res = tg_client.fetch_messages(
-                api_id, api_hash, sess, channel,
-                limit=batch_limit,
-                min_id=0,
-                media_root=media_root,
-                offset_id=int(oldest),
-            )
-            if not res.get("ok"):
-                return {"ok": False, "new": 0, "error": res.get("error", "خطای ناشناخته")}
-            raw_msgs = res.get("messages") or []
-        else:
-            raw_msgs = scraper.fetch_older(channel, before_id=int(oldest), max_pages=1)
+        # واکشی در دسته‌های کوچک تا رسیدن به مرز فایل محصول قدیمی‌تر (حداکثر ۴۰ پیام برای یک محصول)
+        chunk_size = 10
+        max_chunks = 4
+        cursor = int(oldest)
+        collected_raw = []
+        hit_next_product_file = False
+        reached_channel_start = False
 
-        if not raw_msgs:
+        for _ in range(max_chunks):
+            if cursor <= 1:
+                reached_channel_start = True
+                break
+            if engine == "telethon":
+                api_id = int(API_ID_ENV or s.get("api_id", "") or 0)
+                api_hash = API_HASH_ENV or s.get("api_hash", "")
+                sess = TG_SESSION_ENV or s.get("tg_session", "")
+                if not (api_id and api_hash and sess):
+                    _set_backfill_state(active=False, phase="error", last_error="telegram_not_configured")
+                    return {"ok": False, "new": 0, "error": "telegram_not_configured"}
+                res = tg_client.fetch_messages(
+                    api_id, api_hash, sess, channel,
+                    limit=chunk_size,
+                    min_id=0,
+                    media_root=media_root,
+                    offset_id=cursor,
+                )
+                if not res.get("ok"):
+                    err = res.get("error", "خطای ناشناخته")
+                    _set_backfill_state(active=False, phase="error", last_error=err)
+                    return {"ok": False, "new": 0, "error": err}
+                batch = res.get("messages") or []
+            else:
+                batch = scraper.fetch_older(channel, before_id=cursor, max_pages=1)
+
+            if not batch:
+                reached_channel_start = True
+                break
+
+            # مرتب‌سازی از جدیدترین به قدیمی‌ترین تا مرز محصول دقیق پیدا شود
+            batch_sorted = sorted(batch, key=lambda x: int(x.get("id") or 0), reverse=True)
+            files_in_collected = sum(1 for x in collected_raw if products.is_file_post(x))
+
+            for m in batch_sorted:
+                if products.is_file_post(m):
+                    if files_in_collected >= 1:
+                        # به فایل محصولِ قدیمی‌تر رسیدیم؛ همین‌جا متوقف می‌شویم تا محصول فعلی کامل بماند
+                        hit_next_product_file = True
+                        break
+                    files_in_collected += 1
+                collected_raw.append(m)
+
+            if hit_next_product_file:
+                break
+
+            ids_b = [int(m["id"]) for m in batch_sorted if m.get("id")]
+            min_b = min(ids_b) if ids_b else 1
+            if min_b <= 1 or (engine == "telethon" and len(batch) < chunk_size):
+                reached_channel_start = True
+                break
+            cursor = min_b
+
+        if not collected_raw:
             exhausted_map[channel] = True
             store.save_settings({"backfill_exhausted": exhausted_map})
+            _set_backfill_state(active=False, channel=channel, phase="exhausted")
             return {"ok": True, "new": 0, "exhausted": True}
 
         # فیلتر قطعی شناسه‌های تکراری پیش از پردازش/انتشار تا محصول تکراری ساخته نشود
-        existing_ids = store.existing_message_ids(channel, [m.get("id") for m in raw_msgs])
-        fresh_raw = [m for m in raw_msgs if m.get("id") is not None and str(m.get("id")) not in existing_ids]
+        existing_ids = store.existing_message_ids(channel, [m.get("id") for m in collected_raw])
+        fresh_raw = [m for m in collected_raw if m.get("id") is not None and str(m.get("id")) not in existing_ids]
 
         msgs = []
         for m in fresh_raw:
@@ -577,6 +657,7 @@ def do_idle_history_backfill_step(channel: str) -> dict:
         new_inserted = store.upsert_messages(channel, msgs) if msgs else 0
         published = 0
         if do_publish and msgs:
+            _set_backfill_state(phase="publishing")
             for m in msgs:
                 try:
                     if publisher.publish_message(m, pub_cfg, media_root=media_root, channel=channel).get("ok"):
@@ -585,16 +666,38 @@ def do_idle_history_backfill_step(channel: str) -> dict:
                     print(f"[idle-backfill][publish] @{channel}#{m.get('id')}: {pe}", flush=True)
             store.upsert_messages(channel, msgs)
 
-        fetched_ids = [int(m["id"]) for m in raw_msgs if m.get("id")]
-        min_fetched = min(fetched_ids) if fetched_ids else int(oldest)
-        exhausted_now = (min_fetched <= 1) or (len(raw_msgs) < batch_limit and engine == "telethon")
+        exhausted_now = reached_channel_start and not hit_next_product_file
         if exhausted_now:
             exhausted_map[channel] = True
             store.save_settings({"backfill_exhausted": exhausted_map})
 
-        # اگر هنوز به ابتدای کانال نرسیده‌ایم، قدیمی‌ترین گروه نیمه‌کاره را نگه می‌داریم تا در دور بعدی کامل شود
-        grouped_cnt = _auto_group_new(channel, msgs, skip_oldest_group=not exhausted_now) if msgs else 0
-        del msgs, raw_msgs, fresh_raw
+        grouped_cnt = 0
+        if msgs:
+            _set_backfill_state(phase="grouping")
+            # چون دقیقاً یک محصول کامل تا مرز فایل قبلی استخراج شده، گروه‌بندی را کامل انجام می‌دهیم
+            grouped_cnt = _auto_group_new(channel, msgs, skip_oldest_group=False)
+
+        last_title = ""
+        for m in msgs:
+            if m.get("title"):
+                last_title = str(m.get("title"))[:80]
+                break
+        if not last_title and msgs:
+            last_title = str(msgs[0].get("media_name") or f"#{msgs[0].get('id')}")[:80]
+
+        new_oldest = store.oldest_id(channel)
+        with _idle_backfill_lock:
+            _idle_backfill_state["active"] = False
+            _idle_backfill_state["channel"] = channel
+            _idle_backfill_state["phase"] = "exhausted" if exhausted_now else "idle"
+            _idle_backfill_state["current_oldest_id"] = new_oldest
+            if last_title:
+                _idle_backfill_state["last_product_title"] = last_title
+            _idle_backfill_state["last_product_msgs"] = len(msgs)
+            _idle_backfill_state["total_products_extracted"] += max(0, int(grouped_cnt or (1 if published else 0)))
+            _idle_backfill_state["last_run_at"] = time.strftime("%H:%M:%S")
+
+        del msgs, collected_raw, fresh_raw
         gc.collect()
         return {
             "ok": True,
@@ -604,6 +707,7 @@ def do_idle_history_backfill_step(channel: str) -> dict:
             "exhausted": exhausted_now,
         }
     except Exception as e:
+        _set_backfill_state(active=False, channel=channel, phase="error", last_error=str(e)[:200])
         return {"ok": False, "new": 0, "error": str(e)}
 
 
@@ -1431,11 +1535,13 @@ def admin_job_status():
                         "job_id": st.get("job_id") or 0,
                         "channel": st.get("channel"),
                         "elapsed": elapsed, "done": done, "total": total,
-                        "percent": pct, "detail": st.get("detail") or ""})
+                        "percent": pct, "detail": st.get("detail") or "",
+                        "idle_backfill": _get_backfill_state()})
     return jsonify({"running": False, "cancelling": False,
                     "job_id": st.get("job_id") or 0,
                     "channel": st.get("channel"),
-                    "result": st.get("result")})
+                    "result": st.get("result"),
+                    "idle_backfill": _get_backfill_state()})
 
 
 @app.route("/admin/job-cancel", methods=["POST"])
