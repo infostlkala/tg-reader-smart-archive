@@ -169,10 +169,23 @@ def _sync_state_async(reason: str = "auto"):
     threading.Thread(target=_run, daemon=True).start()
 
 
+_hydrate_lock = threading.Lock()
+
+
 def auto_hydrate_from_cloud(force: bool = False, include_messages: bool = True) -> dict:
     """بازیابی خودکار هنگام بالا آمدن سرور تازه (حتی بدون Volume مثل Render Free):
     - include_messages=False → بازیابی سریع فقط تنظیمات/سشن/رمز (زیر ۱ ثانیه برای باز شدن فوری پورت)
     - include_messages=True  → بازیابی تنظیمات + کل پیام‌های MySQL سایت"""
+    global _HYDRATED_FROM_CLOUD
+    if not _hydrate_lock.acquire(blocking=False):
+        return {"ok": True, "skipped": True, "reason": "hydrate already in progress"}
+    try:
+        return _auto_hydrate_from_cloud_impl(force=force, include_messages=include_messages)
+    finally:
+        _hydrate_lock.release()
+
+
+def _auto_hydrate_from_cloud_impl(force: bool = False, include_messages: bool = True) -> dict:
     global _HYDRATED_FROM_CLOUD
     cfg = current_pub_cfg()
     if not publisher.publish_enabled(cfg):
@@ -203,12 +216,13 @@ def auto_hydrate_from_cloud(force: bool = False, include_messages: bool = True) 
             _log("hydrate", "در حال بازیابی صفحه‌بندی‌شده پیام‌ها از دیتابیس سایت...", "info")
             channels_seen = set()
             offset = 0
-            page_size = 500
+            page_size = 250
             while restored_messages < 10000:
-                batch = publisher._post_json(
+                batch_res = publisher._post_json(
                     cfg, {"action": "export_messages", "limit": page_size, "offset": offset},
-                    timeout=35, retries=2
-                ).get("messages") or []
+                    timeout=45, retries=4
+                )
+                batch = batch_res.get("messages") or []
                 if not batch:
                     break
                 by_ch = {}
@@ -220,11 +234,13 @@ def auto_hydrate_from_cloud(force: bool = False, include_messages: bool = True) 
                 for ch, ch_msgs in by_ch.items():
                     store.upsert_messages(ch, ch_msgs)
                     restored_messages += len(ch_msgs)
+                batch_len = len(batch)
                 del batch, by_ch
                 gc.collect()
-                if len(channels_seen) == 0 or restored_messages < offset + page_size:
+                if len(channels_seen) == 0 or batch_len < page_size:
                     break
                 offset += page_size
+                time.sleep(0.4)
             # اگر کانال‌ها هنوز روی پیش‌فرض telegram مانده‌اند، از کانال‌های دیتابیس پر کن
             cur_s = store.get_settings()
             if channels_seen and (not cur_s.get("channels") or cur_s.get("channels") == ["telegram"]):
@@ -750,22 +766,25 @@ def _worker_loop():
 
             # فقط زمانی که هیچ پست جدیدی از کانال‌ها نیامده (سرور بیکار است) و جاب دستی فعال نیست، یک قدم تاریخچه قدیمی‌تر را بررسی کن
             if total_new_this_cycle == 0 and s.get("idle_history_backfill", True) and channels and not _job_state.get("running"):
-                exhausted_map = s.get("backfill_exhausted") or {}
-                candidates = [c for c in channels if not exhausted_map.get(c)]
-                if candidates:
-                    target_ch = candidates[backfill_rr_idx % len(candidates)]
-                    backfill_rr_idx += 1
-                    br = do_idle_history_backfill_step(target_ch)
-                    if br.get("new") or br.get("exhausted") or br.get("error"):
+                if os.environ.get("AUTO_HYDRATE", "1") != "0" and store.total_count() == 0:
+                    _set_backfill_state(active=False, phase="error", last_error="در انتظار تکمیل بازیابی ابری پیام‌ها")
+                    _log("idle-backfill", "در انتظار تکمیل بازیابی ابری پیام‌ها از سایت پیش از استخراج تاریخچه", "info")
+                else:
+                    exhausted_map = s.get("backfill_exhausted") or {}
+                    candidates = [c for c in channels if not exhausted_map.get(c)]
+                    if candidates:
+                        target_ch = candidates[backfill_rr_idx % len(candidates)]
+                        backfill_rr_idx += 1
+                        br = do_idle_history_backfill_step(target_ch)
                         lvl_b = "err" if br.get("error") else ("ok" if br.get("new") else "info")
                         _log(
                             "idle-backfill",
                             f"@{target_ch}: old_new={br.get('new', 0)} pub={br.get('published', 0)} grp={br.get('grouped', 0)} exhausted={br.get('exhausted', False)} err={br.get('error', '-')}",
                             lvl_b,
                         )
-                    if (br.get("new") or 0) > 0:
-                        backfill_did_work = True
-                    gc.collect()
+                        if (br.get("new") or 0) > 0:
+                            backfill_did_work = True
+                        gc.collect()
 
         # اولویت با فایل‌های جدید: اگر دسته کامل جدید بود ۱۵ ثانیه، اگر بیکار بود و تاریخچه پر شد ۲۰ ثانیه، وگرنه refresh_interval
         if had_full_batch:
