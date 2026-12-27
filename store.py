@@ -11,6 +11,9 @@ DEFAULT_SETTINGS = {
     "web_max_pages": 5,            # فقط موتور web: حداکثر صفحات (هر صفحه ~20 پیام)
     "refresh_interval": 60,        # فواصل بررسی پیام‌های جدید (ثانیه)
     "live_listen": True,           # دریافت زنده پیام جدید (موتور telethon)
+    "idle_history_backfill": True, # تکمیل خودکار تاریخچه کانال در زمان بیکاری (اولویت با پست جدید)
+    "idle_backfill_batch": 20,     # تعداد پیام در هر نوبت تکمیل تاریخچه
+    "backfill_exhausted": {},      # وضعیت اتمام تاریخچه به ازای هر کانال
     "max_stored": 2000,            # سقف تعداد پیام ذخیره‌شده برای هر کانال
     "display_limit": 50,           # تعداد پیام نمایش‌داده‌شده در صفحه عمومی
     "relay_mode": "none",          # none (مستقیم) | proxy | base_url
@@ -274,6 +277,28 @@ class Store:
             except Exception:
                 msgs = self.get_messages(channel, limit=10**9)
                 return min((int(m["id"]) for m in msgs), default=None)
+
+    def existing_message_ids(self, channel: str, ids: list) -> set:
+        """برگرداندن مجموعه شناسه‌هایی که از قبل در SQLite این کانال ثبت شده‌اند."""
+        clean = [str(i) for i in ids if i is not None]
+        if not clean:
+            return set()
+        found = set()
+        with self._lock:
+            try:
+                with self._connect() as conn:
+                    ch = str(channel)
+                    for i in range(0, len(clean), 400):
+                        chunk = clean[i:i + 400]
+                        ph = ",".join("?" for _ in chunk)
+                        rows = conn.execute(
+                            f"SELECT message_id FROM messages WHERE channel=? AND message_id IN ({ph})",
+                            [ch] + chunk,
+                        ).fetchall()
+                        found.update(str(r["message_id"]) for r in rows)
+            except Exception:
+                pass
+        return found
 
     def latest_id(self, channel: str):
         with self._lock:

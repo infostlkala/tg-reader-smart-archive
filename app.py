@@ -364,7 +364,7 @@ def guess_category(filename: str, text_body: str, media_type: str) -> str:
 MEDIA_TMP_ROOT = os.environ.get("MEDIA_TMP_ROOT", "/tmp/tg-media")
 
 
-def _auto_group_new(channel: str, new_msgs: list) -> int:
+def _auto_group_new(channel: str, new_msgs: list, skip_oldest_group: bool = False) -> int:
     """بعد از دریافت پیام‌های جدید: اگر پست فایل‌دار جدید رسیده،
     گروه‌بندی محصولات جدید (حتی بدون AI، با قاعده zip-boundary) انجام می‌شود."""
     if not new_msgs or not publisher.publish_enabled(current_pub_cfg()):
@@ -372,7 +372,7 @@ def _auto_group_new(channel: str, new_msgs: list) -> int:
     if not any(products.is_file_post(m) for m in new_msgs):
         return 0  # پست فایل‌دار جدیدی نیست؛ الگوی محصول تکمیل نشده
     try:
-        grouped, _, _ = _group_products_job(channel, only_ungrouped=True)
+        grouped, _, _ = _group_products_job(channel, only_ungrouped=True, skip_oldest_group=skip_oldest_group)
         if grouped:
             print(f"[group] @{channel}: auto-grouped {grouped} product(s)", flush=True)
         return grouped
@@ -515,6 +515,98 @@ def do_fetch(channel: str, full_history: bool = False,
         return {"ok": False, "new": 0, "error": str(e)}
 
 
+def do_idle_history_backfill_step(channel: str) -> dict:
+    """تکمیل تدریجی تاریخچه قدیمی‌تر کانال در زمان بیکاری (وقتی هیچ پست جدیدی نیامده).
+    پیام‌های از قبل ثبت‌شده و پوشه‌های حذف‌شده کاملاً نادیده گرفته می‌شوند تا محصول تکراری ساخته نشود."""
+    s = store.get_settings()
+    engine = s.get("engine", "telethon")
+    exhausted_map = dict(s.get("backfill_exhausted") or {})
+    if exhausted_map.get(channel):
+        return {"ok": True, "new": 0, "exhausted": True}
+
+    oldest = store.oldest_id(channel)
+    if oldest is None:
+        # کانال هنوز هیچ پیامی ندارد؛ دریافت اولیه با do_fetch انجام می‌شود
+        return do_fetch(channel, fetch_limit=min(20, int(s.get("idle_backfill_batch", 20) or 20)))
+    if int(oldest) <= 1:
+        exhausted_map[channel] = True
+        store.save_settings({"backfill_exhausted": exhausted_map})
+        return {"ok": True, "new": 0, "exhausted": True}
+
+    batch_limit = max(5, min(40, int(s.get("idle_backfill_batch", 20) or 20)))
+    pub_cfg = current_pub_cfg()
+    do_publish = publisher.publish_enabled(pub_cfg)
+    media_root = MEDIA_TMP_ROOT if do_publish else os.path.join(DATA_DIR, "media")
+
+    try:
+        if engine == "telethon":
+            api_id = int(API_ID_ENV or s.get("api_id", "") or 0)
+            api_hash = API_HASH_ENV or s.get("api_hash", "")
+            sess = TG_SESSION_ENV or s.get("tg_session", "")
+            if not (api_id and api_hash and sess):
+                return {"ok": False, "new": 0, "error": "telegram_not_configured"}
+            res = tg_client.fetch_messages(
+                api_id, api_hash, sess, channel,
+                limit=batch_limit,
+                min_id=0,
+                media_root=media_root,
+                offset_id=int(oldest),
+            )
+            if not res.get("ok"):
+                return {"ok": False, "new": 0, "error": res.get("error", "خطای ناشناخته")}
+            raw_msgs = res.get("messages") or []
+        else:
+            raw_msgs = scraper.fetch_older(channel, before_id=int(oldest), max_pages=1)
+
+        if not raw_msgs:
+            exhausted_map[channel] = True
+            store.save_settings({"backfill_exhausted": exhausted_map})
+            return {"ok": True, "new": 0, "exhausted": True}
+
+        # فیلتر قطعی شناسه‌های تکراری پیش از پردازش/انتشار تا محصول تکراری ساخته نشود
+        existing_ids = store.existing_message_ids(channel, [m.get("id") for m in raw_msgs])
+        fresh_raw = [m for m in raw_msgs if m.get("id") is not None and str(m.get("id")) not in existing_ids]
+
+        msgs = []
+        for m in fresh_raw:
+            m = enrich_message(m, channel)
+            if engine == "telethon":
+                _clean_local_archive_for_msg(m, media_root)
+            msgs.append(m)
+
+        new_inserted = store.upsert_messages(channel, msgs) if msgs else 0
+        published = 0
+        if do_publish and msgs:
+            for m in msgs:
+                try:
+                    if publisher.publish_message(m, pub_cfg, media_root=media_root, channel=channel).get("ok"):
+                        published += 1
+                except Exception as pe:
+                    print(f"[idle-backfill][publish] @{channel}#{m.get('id')}: {pe}", flush=True)
+            store.upsert_messages(channel, msgs)
+
+        fetched_ids = [int(m["id"]) for m in raw_msgs if m.get("id")]
+        min_fetched = min(fetched_ids) if fetched_ids else int(oldest)
+        exhausted_now = (min_fetched <= 1) or (len(raw_msgs) < batch_limit and engine == "telethon")
+        if exhausted_now:
+            exhausted_map[channel] = True
+            store.save_settings({"backfill_exhausted": exhausted_map})
+
+        # اگر هنوز به ابتدای کانال نرسیده‌ایم، قدیمی‌ترین گروه نیمه‌کاره را نگه می‌داریم تا در دور بعدی کامل شود
+        grouped_cnt = _auto_group_new(channel, msgs, skip_oldest_group=not exhausted_now) if msgs else 0
+        del msgs, raw_msgs, fresh_raw
+        gc.collect()
+        return {
+            "ok": True,
+            "new": new_inserted,
+            "published": published,
+            "grouped": grouped_cnt,
+            "exhausted": exhausted_now,
+        }
+    except Exception as e:
+        return {"ok": False, "new": 0, "error": str(e)}
+
+
 _worker_lock_fh = None
 _worker_thread = None
 _worker_pid = 0
@@ -523,12 +615,13 @@ WORKER_BATCH_LIMIT = max(1, int(os.environ.get("WORKER_BATCH_LIMIT", "10") or 10
 
 
 def _worker_loop():
-    """حلقه پس‌زمینه: ابتدا در صورت خالی بودن SQLite پیام‌ها را از سایت بازیابی می‌کند،
-    سپس هر refresh_interval ثانیه در دسته‌های کوچک (سازگار با رم 512MB Render) کانال‌ها را چک می‌کند."""
+    """حلقه پس‌زمینه: ابتدا با اولویت کامل پیام‌های جدید تمام کانال‌ها را بررسی می‌کند،
+    و فقط وقتی هیچ پست جدیدی نیامده (زمان بیکاری سرور) تاریخچه کانال‌ها را بدون تکرار تکمیل می‌کند."""
     if os.environ.get("AUTO_HYDRATE", "1") != "0" and store.total_count() == 0:
         auto_hydrate_from_cloud(force=False, include_messages=True)
     time.sleep(5)  # فرصت کوتاه تا سرور HTTP کاملاً تثبیت شود
     _log("worker", f"حلقه خودکار دریافت پیام‌ها فعال شد (pid={os.getpid()}, batch={WORKER_BATCH_LIMIT})", "ok")
+    backfill_rr_idx = 0
     while True:
         # اگر بازیابی ابری هنگام بالا آمدن به دلیل تغییر IP/DNS یا قطعی موقت ناموفق بوده، خودکار مجدداً تلاش کن
         if os.environ.get("AUTO_HYDRATE", "1") != "0" and (not _HYDRATED_FROM_CLOUD or store.total_count() == 0):
@@ -537,16 +630,46 @@ def _worker_loop():
                 auto_hydrate_from_cloud(force=False, include_messages=True)
         s = store.get_settings()
         had_full_batch = False
+        total_new_this_cycle = 0
+        backfill_did_work = False
         if s.get("live_listen", True) and not is_locally_paused():
-            for ch in s.get("channels", []):
+            channels = list(s.get("channels", []))
+            for ch in channels:
                 r = do_fetch(ch, fetch_limit=WORKER_BATCH_LIMIT)
-                if (r.get("new") or 0) >= WORKER_BATCH_LIMIT:
+                got_new = int(r.get("new") or 0)
+                total_new_this_cycle += got_new
+                if got_new >= WORKER_BATCH_LIMIT:
                     had_full_batch = True
-                lvl = "err" if r.get("error") else ("ok" if r.get("new") else "info")
+                lvl = "err" if r.get("error") else ("ok" if got_new else "info")
                 _log("worker", f"@{ch}: new={r.get('new')} pub={r.get('published', 0)} grp={r.get('grouped', 0)} err={r.get('error', '-')}", lvl)
                 gc.collect()
-        # اگر دسته کامل آمد (پیام‌های عقب‌افتاده هنوز هست)، ۱۵ ثانیه بعد دسته بعدی را بگیر
-        wait_s = 15 if had_full_batch else max(15, int(s.get("refresh_interval", 60)))
+
+            # فقط زمانی که هیچ پست جدیدی از کانال‌ها نیامده (سرور بیکار است) و جاب دستی فعال نیست، یک قدم تاریخچه قدیمی‌تر را بررسی کن
+            if total_new_this_cycle == 0 and s.get("idle_history_backfill", True) and channels and not _job_state.get("running"):
+                exhausted_map = s.get("backfill_exhausted") or {}
+                candidates = [c for c in channels if not exhausted_map.get(c)]
+                if candidates:
+                    target_ch = candidates[backfill_rr_idx % len(candidates)]
+                    backfill_rr_idx += 1
+                    br = do_idle_history_backfill_step(target_ch)
+                    if br.get("new") or br.get("exhausted") or br.get("error"):
+                        lvl_b = "err" if br.get("error") else ("ok" if br.get("new") else "info")
+                        _log(
+                            "idle-backfill",
+                            f"@{target_ch}: old_new={br.get('new', 0)} pub={br.get('published', 0)} grp={br.get('grouped', 0)} exhausted={br.get('exhausted', False)} err={br.get('error', '-')}",
+                            lvl_b,
+                        )
+                    if (br.get("new") or 0) > 0:
+                        backfill_did_work = True
+                    gc.collect()
+
+        # اولویت با فایل‌های جدید: اگر دسته کامل جدید بود ۱۵ ثانیه، اگر بیکار بود و تاریخچه پر شد ۲۰ ثانیه، وگرنه refresh_interval
+        if had_full_batch:
+            wait_s = 15
+        elif backfill_did_work:
+            wait_s = min(20, max(15, int(s.get("refresh_interval", 60))))
+        else:
+            wait_s = max(15, int(s.get("refresh_interval", 60)))
         time.sleep(wait_s)
 
 
@@ -986,6 +1109,7 @@ def admin_save():
         "max_stored": int(request.form.get("max_stored", 2000) or 2000),
         "display_limit": int(request.form.get("display_limit", 50) or 50),
         "live_listen": request.form.get("live_listen") == "on",
+        "idle_history_backfill": request.form.get("idle_history_backfill") == "on",
     }
     store.save_settings(s)
     _sync_state_async("admin_save")
@@ -1748,7 +1872,8 @@ def admin_group_products():
 
 
 def _group_products_job(channel: str, only_ungrouped: bool = False,
-                        cancel_check=None, progress_cb=None) -> tuple:
+                        cancel_check=None, progress_cb=None,
+                        skip_oldest_group: bool = False) -> tuple:
     # گروه‌بندی zip-محور (قاعده کاربر): از هر zip تا zip قبلی = یک محصول
     pub_cfg = current_pub_cfg()
     if not publisher.publish_enabled(pub_cfg):
@@ -1759,6 +1884,12 @@ def _group_products_job(channel: str, only_ungrouped: bool = False,
     msgs = store.get_messages(channel, 10**9)
     media_msgs = [m for m in msgs if m.get("has_media") and m.get("media_url")]
     zgroups = products.zip_boundary_groups(media_msgs)
+    if skip_oldest_group and len(zgroups) > 1:
+        oldest_idx = min(
+            range(len(zgroups)),
+            key=lambda i: min((int(m.get("id") or 0) for m in (zgroups[i].get("members") or []) if m.get("id")), default=0),
+        )
+        zgroups = [zg for i, zg in enumerate(zgroups) if i != oldest_idx]
     print(f"[group] @{channel}: {len(zgroups)} zip-boundary group(s), "
           f"only_ungrouped={only_ungrouped}, ai={'ready' if ai_ok else 'OFF'} (model={_ai['model']})",
           flush=True)

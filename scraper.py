@@ -91,3 +91,30 @@ def fetch_history(channel: str, max_messages: int = 100) -> list:
             seen.add(m["id"])
             unique.append(m)
     return unique
+
+
+def fetch_older(channel: str, before_id: int, max_pages: int = 1) -> list:
+    """دریافت پیام‌های قدیمی‌تر از before_id برای تکمیل تدریجی تاریخچه."""
+    if not before_id or int(before_id) <= 1:
+        return []
+    collected, before = [], int(before_id)
+    for _ in range(max(1, int(max_pages))):
+        page = fetch_page(channel, before=before)
+        if not page:
+            break
+        older = [m for m in page if m.get("id") and int(m["id"]) < int(before_id)]
+        if not older:
+            break
+        collected.extend(older)
+        ids = [int(m["id"]) for m in older if m.get("id")]
+        oldest = min(ids) if ids else 0
+        if oldest <= 1 or oldest >= before:
+            break
+        before = oldest
+        time.sleep(1)
+    seen, unique = set(), []
+    for m in collected:
+        if m.get("id") and m["id"] not in seen:
+            seen.add(m["id"])
+            unique.append(m)
+    return unique

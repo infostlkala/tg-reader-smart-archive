@@ -962,6 +962,10 @@ table.pro tr:hover td { background: rgba(148, 163, 184, .04); }
               <input type="checkbox" id="live" name="live_listen" {{ 'checked' if settings.live_listen }}>
               <label for="live">دریافت خودکار فعال باشد</label>
             </div>
+            <div class="chk-row">
+              <input type="checkbox" id="idle_backfill" name="idle_history_backfill" {{ 'checked' if settings.get('idle_history_backfill', True) }}>
+              <label for="idle_backfill">در زمان بیکاری (وقتی پست جدیدی نیست)، تاریخچه کانال بدون تکرار تکمیل شود</label>
+            </div>
             <button class="btn btn-primary" type="submit">💾 ذخیره تنظیمات</button>
           </form>
         </div>
