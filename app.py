@@ -1069,7 +1069,7 @@ def index():
     channels = s.get("channels", [])
     active = request.args.get("ch", channels[0] if channels else "")
     limit = int(s.get("display_limit", 50))
-    msgs = store.get_messages(active, limit) if active else []
+    msgs = store.get_recent_activity_messages(active, limit) if active else []
     counts = {ch: store.count(ch) for ch in channels}
     return render_template("index.html", settings=s, channels=channels,
                            active=active, messages=msgs, counts=counts)

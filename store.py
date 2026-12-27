@@ -226,6 +226,22 @@ class Store:
             except Exception:
                 return []
 
+    def get_recent_activity_messages(self, channel: str, limit: int = 50) -> list:
+        """برگرداندن پیام‌ها بر اساس جدیدترین زمان ثبت/به‌روزرسانی (نمایش محصولات تاریخچه در نمای عمومی)."""
+        with self._lock:
+            try:
+                with self._connect() as conn:
+                    rows = conn.execute(
+                        "SELECT payload_json FROM messages WHERE channel=? "
+                        "ORDER BY updated_at DESC, CAST(message_id AS INTEGER) DESC LIMIT ?",
+                        (str(channel), max(1, int(limit))),
+                    ).fetchall()
+                if rows:
+                    return [json.loads(row["payload_json"]) for row in rows]
+            except Exception:
+                pass
+        return self.get_messages(channel, limit=limit)
+
     def total_count(self) -> int:
         with self._lock:
             try:

@@ -31,12 +31,20 @@ try {
     exit('<h1 style="font-family:sans-serif;direction:rtl;text-align:center;margin-top:60px">خطای اتصال دیتابیس</h1>');
 }
 
+$cols = [];
+try {
+    $cols = $pdo->query('SHOW COLUMNS FROM tg_messages')->fetchAll(PDO::FETCH_COLUMN);
+} catch (Throwable $e) {}
+$hasUpdated = in_array('updated_at', $cols, true);
+$hasCreated = in_array('created_at', $cols, true);
+$extraCols = ($hasUpdated ? ', updated_at' : '') . ($hasCreated ? ', created_at' : '');
+
 $rows = $pdo->query(
     "SELECT id, channel, date, title, description, text, category, tags,
             has_media, media_name, media_path, media_url, media_mime,
-            product_folder, link
+            product_folder, link{$extraCols}
      FROM tg_messages
-     ORDER BY CAST(id AS SIGNED) DESC"
+     ORDER BY " . ($hasUpdated ? 'updated_at DESC, ' : ($hasCreated ? 'created_at DESC, ' : '')) . "CAST(id AS SIGNED) DESC"
 )->fetchAll();
 
 function h($s) {
@@ -207,8 +215,24 @@ foreach ($rows as $m) {
     }
 }
 
-// مرتب‌سازی محصولات بر اساس جدیدترین تاریخ و شناسه عددی
+function product_max_activity_ts(array $members) {
+    $max = '';
+    foreach ($members as $m) {
+        $ts = !empty($m['updated_at']) ? (string)$m['updated_at'] : (!empty($m['created_at']) ? (string)$m['created_at'] : '');
+        if ($ts !== '' && strcmp($ts, $max) > 0) {
+            $max = $ts;
+        }
+    }
+    return $max;
+}
+
+// مرتب‌سازی محصولات بر اساس جدیدترین زمان ثبت/استخراج، سپس تاریخ پست و شناسه عددی
 uasort($products, function ($a, $b) {
+    $ta = product_max_activity_ts($a);
+    $tb = product_max_activity_ts($b);
+    if ($ta !== $tb) {
+        return strcmp($tb, $ta);
+    }
     $da = isset($a[0]['date']) ? (string)$a[0]['date'] : '';
     $db = isset($b[0]['date']) ? (string)$b[0]['date'] : '';
     if ($da !== $db) {
