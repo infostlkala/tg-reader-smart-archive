@@ -6,12 +6,20 @@
  * آدرس: https://stlkala.com/gallery.php
  */
 header('Content-Type: text/html; charset=utf-8');
+header('X-Robots-Tag: noindex, nofollow, noarchive, nosnippet');
+header('Cache-Control: private, no-store, no-cache, must-revalidate, max-age=0');
+header('Pragma: no-cache');
 
-// پیشنهاد امنیتی: می‌توانید اطلاعات دیتابیس را در فایل gallery-config.php کنار همین فایل قرار دهید
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+
+// پیشنهاد امنیتی: می‌توانید اطلاعات دیتابیس یا رمز اختصاصی را در فایل gallery-config.php کنار همین فایل قرار دهید
 $DB_HOST = 'localhost';
 $DB_NAME = 'elecset3_tgarchive';
 $DB_USER = 'elecset3_tguser';
 $DB_PASS = 'Tglo0qHPOrMVX-6OgzQvI!7x';
+$GALLERY_PASSWORD = '';
 if (is_file(__DIR__ . '/gallery-config.php')) {
     require __DIR__ . '/gallery-config.php';
 }
@@ -29,6 +37,74 @@ try {
 } catch (PDOException $e) {
     http_response_code(500);
     exit('<h1 style="font-family:sans-serif;direction:rtl;text-align:center;margin-top:60px">خطای اتصال دیتابیس</h1>');
+}
+
+if (isset($_GET['logout'])) {
+    unset($_SESSION['stlkala_gallery_admin']);
+    header('Location: gallery.php');
+    exit;
+}
+
+$loginError = '';
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['gallery_password'])) {
+    $entered = (string)$_POST['gallery_password'];
+    $authed = false;
+    if ($GALLERY_PASSWORD !== '' && hash_equals($GALLERY_PASSWORD, $entered)) {
+        $authed = true;
+    } else {
+        try {
+            $admRows = $pdo->query("SELECT password_hash FROM users WHERE role = 'admin' AND status = 'active'")->fetchAll();
+            foreach ($admRows as $ar) {
+                if (!empty($ar['password_hash']) && password_verify($entered, (string)$ar['password_hash'])) {
+                    $authed = true;
+                    break;
+                }
+            }
+        } catch (Throwable $e) {}
+    }
+    if ($authed) {
+        $_SESSION['stlkala_gallery_admin'] = true;
+        header('Location: gallery.php');
+        exit;
+    }
+    $loginError = 'رمز عبور مدیریت نادرست است.';
+}
+
+if (empty($_SESSION['stlkala_gallery_admin'])) {
+    http_response_code(401);
+    ?><!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow, noarchive, nosnippet">
+<title>ورود اختصاصی مدیر</title>
+<style>
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px;
+    background:#0f1420; color:#e8edf5; font-family:Vazirmatn,Tahoma,sans-serif; }
+  .box { width:100%; max-width:380px; background:#171f2e; border:1px solid #26324c; border-radius:18px; padding:28px; }
+  h1 { font-size:18px; margin-bottom:8px; text-align:center; }
+  p { font-size:12px; color:#8fa0b8; text-align:center; margin-bottom:18px; }
+  input { width:100%; padding:11px 14px; border-radius:12px; border:1px solid #2c3a57;
+    background:#0f1420; color:#fff; font-size:14px; margin-bottom:12px; text-align:center; }
+  button { width:100%; padding:11px; border:0; border-radius:12px; background:#4f8cff;
+    color:#fff; font-weight:700; font-size:14px; cursor:pointer; }
+  .err { background:rgba(239,68,68,.15); border:1px solid rgba(239,68,68,.4); color:#fca5a5;
+    font-size:12px; padding:8px 12px; border-radius:10px; margin-bottom:12px; text-align:center; }
+</style>
+</head>
+<body>
+  <form class="box" method="post">
+    <h1>دسترسی خصوصی گالری</h1>
+    <p>این صفحه عمومی نیست و فقط با رمز مدیریت Stlkala قابل مشاهده است.</p>
+    <?php if ($loginError !== ''): ?><div class="err"><?= htmlspecialchars($loginError, ENT_QUOTES, 'UTF-8') ?></div><?php endif; ?>
+    <input type="password" name="gallery_password" placeholder="رمز عبور مدیر" required autofocus>
+    <button type="submit">ورود به گالری</button>
+  </form>
+</body>
+</html><?php
+    exit;
 }
 
 $cols = [];
@@ -334,7 +410,8 @@ function page_url($p, $q, $cat, $files, $ch = '') {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>گالری محصولات — مدل‌های سه‌بعدی</title>
+<meta name="robots" content="noindex, nofollow, noarchive, nosnippet">
+<title>گالری خصوصی مدیریت — مدل‌های سه‌بعدی</title>
 <style>
   :root { --bg:#0f1420; --card:#171f2e; --card2:#1c2537; --txt:#e8edf5;
     --muted:#8fa0b8; --accent:#4f8cff; --accent2:#7b5cff; --radius:16px; }
@@ -347,6 +424,8 @@ function page_url($p, $q, $cat, $files, $ch = '') {
   .hero h1 { font-size:28px; background:linear-gradient(90deg,var(--accent),var(--accent2));
     -webkit-background-clip:text; background-clip:text; color:transparent; }
   .hero p { color:var(--muted); margin-top:8px; font-size:14px; }
+  .logout-btn { display:inline-block; margin-top:12px; padding:6px 14px; border-radius:10px;
+    background:#1c2537; border:1px solid #2b3957; color:#cbd5e1; font-size:12px; text-decoration:none; }
   .stats { display:flex; gap:12px; justify-content:center; margin-top:16px; flex-wrap:wrap; }
   .stat { background:var(--card); border:1px solid #26324c; border-radius:12px;
     padding:8px 18px; font-size:13px; }
@@ -454,6 +533,7 @@ function page_url($p, $q, $cat, $files, $ch = '') {
       <div class="stat">🔎 نتایج فیلتر <b><?= $totalFiltered ?></b></div>
     <?php endif; ?>
   </div>
+  <a class="logout-btn" href="?logout=1">🔒 خروج از گالری خصوصی</a>
 </div>
 
 <div class="wrap">
