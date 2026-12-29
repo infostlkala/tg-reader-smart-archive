@@ -1,6 +1,7 @@
 """Telegram Public Channel Reader — Flask app for Liara
 صفحه عمومی برای نمایش محتوا + صفحه ادمین محافظت‌شده با رمز برای تنظیم متغیرها."""
 import gc
+import hmac
 import os
 import sys
 import json
@@ -144,6 +145,7 @@ def build_cloud_state() -> dict:
         "saved_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
         "settings": clean_settings,
         "runtime_env": _collect_runtime_env(),
+        "deleted_folders": store.get_deleted_folders(),
     }
 
 
@@ -210,6 +212,8 @@ def _auto_hydrate_from_cloud_impl(force: bool = False, include_messages: bool = 
                 if st_res.get("updated_at"):
                     merged["last_cloud_backup"] = str(st_res["updated_at"])
                 store.save_settings(merged)
+                if isinstance(cloud_state.get("deleted_folders"), list):
+                    store.restore_deleted_folders(cloud_state["deleted_folders"])
                 apply_network_settings()
                 restored_settings = True
         if include_messages and (force or local_total == 0):
@@ -1096,10 +1100,10 @@ def api_messages(channel):
 def api_sync_from_store():
     """همگام‌سازی دوطرفه ویرایش/حذف محصول از سایت stlkala.com به سرور تلگرام."""
     pub_cfg = current_pub_cfg()
+    # سایت با همان SYNC_SECRET خود پنل (PUBLISH_SECRET) صدا می‌زند؛ کلید بازگشتی current_pub_cfg «secret» است.
     expected = (
-        (pub_cfg.get("publish_secret") or "").strip()
-        or os.environ.get("PUBLISH_SECRET", "").strip()
-        or os.environ.get("SYNC_SECRET", "").strip()
+        os.environ.get("SYNC_SECRET", "").strip()
+        or (pub_cfg.get("secret") or "").strip()
     )
     provided = (request.headers.get("X-Sync-Secret") or "").strip()
     if not expected or not provided or not hmac.compare_digest(expected, provided):
@@ -2875,20 +2879,28 @@ def admin_migration_bundle():
     pub = current_pub_cfg()
     boot = publisher.bootstrap_string(pub)
     renv = _collect_runtime_env()
-    # ساخت بلوک آماده برای Railway Raw Editor
+    # ساخت بلوک آماده برای Render / Raw Editor
     minimal_lines = []
     if boot:
         minimal_lines.append(f"BOOTSTRAP_CONFIG={boot}")
     minimal_lines.append(f"SECRET_KEY={SECRET_KEY}")
-    minimal_lines.append("DATA_DIR=/data")
+    minimal_lines.append("DATA_DIR=/tmp/tg-data")
+    minimal_lines.append("AUTO_HYDRATE=1")
+    minimal_lines.append("WORKER_ENABLED=1")
 
     full_lines = []
     if pub.get("endpoint_url"):
         full_lines.append(f"PUBLISH_ENDPOINT_URL={pub['endpoint_url']}")
     if pub.get("secret"):
         full_lines.append(f"PUBLISH_SECRET={pub['secret']}")
+    if boot:
+        full_lines.append(f"BOOTSTRAP_CONFIG={boot}")
     full_lines.append(f"SECRET_KEY={SECRET_KEY}")
-    full_lines.append("DATA_DIR=/data")
+    full_lines.append("DATA_DIR=/tmp/tg-data")
+    full_lines.append("AUTO_HYDRATE=1")
+    full_lines.append("WORKER_ENABLED=1")
+    full_lines.append("WORKER_BATCH_LIMIT=10")
+    full_lines.append("PYTHON_VERSION=3.11.11")
     for k in ("ADMIN_PASSWORD", "FTP_HOST", "FTP_PORT", "FTP_USER", "FTP_PASS",
               "FTP_SECURE", "FTP_REMOTE_DIR", "MEDIA_PUBLIC_BASE_URL",
               "MAX_MEDIA_MB", "VISION_ENABLED", "AI_API_BASE_URL", "AI_API_KEY", "AI_MODEL"):
@@ -2916,6 +2928,140 @@ def admin_migration_bundle():
         "worker_paused": is_locally_paused(),
         "cloud": cloud_info,
     })
+
+
+@app.route("/admin/render-migrate", methods=["POST"])
+def admin_render_migrate():
+    """انتقال خودکار ۱-کلیک به یک اکانت جدید Render.com از طریق Render REST API بدون از دست رفتن هیچ داده‌ای."""
+    r = require_admin()
+    if r:
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+
+    import re
+    import requests as req_lib
+
+    body = request.get_json(silent=True) or {}
+    api_key = str(body.get("render_api_key") or "").strip()
+    if not api_key:
+        return jsonify({"ok": False, "error": "لطفاً API Key اکانت جدید Render را وارد کنید."}), 400
+
+    raw_name = str(body.get("service_name") or "").strip().lower()
+    service_name = re.sub(r"[^a-z0-9-]+", "-", raw_name).strip("-")
+    if not service_name:
+        service_name = f"tg-reader-{time.strftime('%m%d-%H%M')}"
+    region = str(body.get("region") or "oregon").strip().lower()
+    if region not in ("oregon", "ohio", "virginia", "frankfurt", "singapore"):
+        region = "oregon"
+    pause_current = bool(body.get("pause_current", True))
+
+    # ۱) بکاپ کامل وضعیت فعلی روی دیتابیس ابری سایت (تنظیمات، سشن، کانال‌ها، AI، FTP، لیست سیاه)
+    backup_res = {"ok": False, "skipped": True}
+    pub = current_pub_cfg()
+    if publisher.publish_enabled(pub):
+        try:
+            backup_res = sync_state_to_cloud(reason="render_migrate")
+        except Exception as e:
+            return jsonify({"ok": False, "error": f"خطا در بکاپ ابری پیش از انتقال: {str(e)[:180]}"}), 500
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+
+    # ۲) دریافت ownerId اکانت جدید از Render API
+    try:
+        ow_resp = req_lib.get("https://api.render.com/v1/owners?limit=10", headers=headers, timeout=20)
+        if ow_resp.status_code in (401, 403):
+            return jsonify({"ok": False, "error": "API Key نامعتبر یا منقضی است. لطفاً کلید جدید از Render بسازید."}), 400
+        if ow_resp.status_code >= 400:
+            return jsonify({"ok": False, "error": f"خطای Render API ({ow_resp.status_code}): {ow_resp.text[:200]}"}), 400
+        owners_raw = ow_resp.json() or []
+        owner_id = ""
+        if isinstance(owners_raw, list) and owners_raw:
+            first = owners_raw[0]
+            owner_obj = first.get("owner") if isinstance(first, dict) and "owner" in first else first
+            if isinstance(owner_obj, dict):
+                owner_id = str(owner_obj.get("id") or "")
+        if not owner_id:
+            return jsonify({"ok": False, "error": "Workspace / Owner در اکانت Render جدید یافت نشد."}), 400
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"خطا در اتصال به Render API: {str(e)[:180]}"}), 500
+
+    # ۳) ساخت لیست کامل متغیرهای محیطی برای سرور جدید
+    boot = publisher.bootstrap_string(pub)
+    renv = _collect_runtime_env()
+    env_map = {
+        "PYTHON_VERSION": "3.11.11",
+        "DATA_DIR": "/tmp/tg-data",
+        "WORKER_ENABLED": "1",
+        "WORKER_BATCH_LIMIT": "10",
+        "AUTO_HYDRATE": "1",
+        "SECRET_KEY": SECRET_KEY,
+    }
+    if boot:
+        env_map["BOOTSTRAP_CONFIG"] = boot
+    if pub.get("endpoint_url"):
+        env_map["PUBLISH_ENDPOINT_URL"] = pub["endpoint_url"]
+    if pub.get("secret"):
+        env_map["PUBLISH_SECRET"] = pub["secret"]
+    for k in PORTABLE_ENV_KEYS:
+        if renv.get(k):
+            env_map[k] = str(renv[k])
+
+    env_vars_payload = [{"key": k, "value": v} for k, v in env_map.items() if v != ""]
+
+    payload = {
+        "type": "web_service",
+        "name": service_name,
+        "ownerId": owner_id,
+        "repo": "https://github.com/infostlkala/tg-reader-smart-archive",
+        "branch": "master",
+        "autoDeploy": "yes",
+        "serviceDetails": {
+            "env": "python",
+            "plan": "free",
+            "region": region,
+            "envSpecificDetails": {
+                "buildCommand": "pip install -r requirements.txt",
+                "startCommand": "gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 2 --timeout 120",
+            },
+            "healthCheckPath": "/health",
+        },
+        "envVars": env_vars_payload,
+    }
+
+    # ۴) ساخت سرویس جدید در اکانت جدید Render
+    try:
+        cr_resp = req_lib.post("https://api.render.com/v1/services", headers=headers, json=payload, timeout=30)
+        if cr_resp.status_code == 409:
+            # نام سرویس تکراری بود؛ پسوند تصادفی اضافه و دوباره تلاش کن
+            payload["name"] = f"{service_name}-{int(time.time()) % 10000}"
+            cr_resp = req_lib.post("https://api.render.com/v1/services", headers=headers, json=payload, timeout=30)
+        if cr_resp.status_code >= 400:
+            return jsonify({"ok": False, "error": f"خطا در ساخت سرویس Render ({cr_resp.status_code}): {cr_resp.text[:250]}"}), 400
+
+        cr_data = cr_resp.json() or {}
+        svc = cr_data.get("service") if isinstance(cr_data, dict) and "service" in cr_data else cr_data
+        svc_id = str((svc or {}).get("id") or "")
+        svc_name = str((svc or {}).get("name") or payload["name"])
+        svc_url = str(((svc or {}).get("serviceDetails") or {}).get("url") or f"https://{svc_name}.onrender.com")
+        dash_url = str((svc or {}).get("dashboardUrl") or (f"https://dashboard.render.com/web/{svc_id}" if svc_id else "https://dashboard.render.com"))
+
+        if pause_current:
+            set_locally_paused(True)
+
+        return jsonify({
+            "ok": True,
+            "service_id": svc_id,
+            "service_name": svc_name,
+            "url": svc_url,
+            "dashboard_url": dash_url,
+            "backup": backup_res,
+            "worker_paused": is_locally_paused(),
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"خطا در ساخت سرویس Render: {str(e)[:180]}"}), 500
 
 
 @app.route("/admin/pause-local", methods=["POST"])
@@ -2966,6 +3112,8 @@ def admin_import_backup():
         if renv:
             merged["runtime_env"] = renv
         store.save_settings(merged)
+        if isinstance(parsed.get("deleted_folders"), list):
+            store.restore_deleted_folders(parsed["deleted_folders"])
         apply_network_settings()
         _sync_state_async("import_backup")
         flash("بکاپ با موفقیت بازیابی شد ✓")

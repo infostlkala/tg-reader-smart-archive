@@ -873,16 +873,16 @@ table.pro tr:hover td { background: rgba(148, 163, 184, .04); }
         </div>
       </section>
 
-      <!-- ════════════════════ TAB 6: 1-CLICK SERVER MIGRATION ════════════════════ -->
+      <!-- ════════════════════ TAB 6: 1-CLICK RENDER.COM MIGRATION ════════════════════ -->
       <section class="tab-pane" id="tab-migrate">
         <div class="card">
           <div class="card-head">
-            <h2>🚀 انتقال ۱-کلیک به سرور Railway جدید</h2>
+            <h2>🚀 انتقال ۱-کلیک به اکانت Render.com جدید (بدون از دست رفتن هیچ داده‌ای)</h2>
             <span class="badge {{ 'b-green' if publish_on else 'b-red' }}">{{ 'همگام‌سازی ابری متصل ✓' if publish_on else 'غیرفعال' }}</span>
           </div>
           <p class="muted" style="margin-bottom:16px;">
-            کل تنظیمات، سشن تلگرام، اطلاعات FTP، هوش مصنوعی و آرشیو پیام‌ها روی دیتابیس دائمی <b>stlkala.com</b> ذخیره می‌شود.
-            برای انتقال به اکانت جدید Railway، سرور جدید فقط با <b>متغیر تک‌خطی <code>BOOTSTRAP_CONFIG</code></b> بالا می‌آید و ظرف ۲ ثانیه خودش را کاملاً بازیابی می‌کند.
+            تمام تنظیمات، سشن تلگرام، کانال‌ها، کلیدهای هوش مصنوعی، FTP، لیست محصولات حذف‌شده و آرشیو پیام‌ها روی دیتابیس دائمی <b>stlkala.com</b> ذخیره می‌شود.
+            با روش زیر می‌توانید کل سرویس را با <b>یک کلیک</b> به یک اکانت جدید <b>Render.com</b> منتقل کنید تا سرور جدید خودش ظرف چند ثانیه همه‌چیز را کامل بازیابی کند.
           </p>
 
           <div class="kpi-grid" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr));margin-bottom:16px;">
@@ -898,10 +898,47 @@ table.pro tr:hover td { background: rgba(148, 163, 184, .04); }
             </div>
           </div>
 
+          <!-- 1-Click Automated Render API Migration -->
+          <div style="border:2px solid rgba(16,185,129,.35);background:rgba(16,185,129,.06);border-radius:14px;padding:16px;margin-bottom:16px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+              <strong style="font-size:14px;">⚡ روش ۱ (پیشنهادی): انتقال کاملاً خودکار با یک کلیک روی اکانت Render جدید</strong>
+              <a class="btn btn-ghost btn-sm" href="https://dashboard.render.com/u/settings#api-keys" target="_blank" rel="noopener">🔑 دریافت API Key از اکانت جدید Render ↗</a>
+            </div>
+            <div class="form-grid" style="margin-bottom:12px;">
+              <div class="field">
+                <label>Render API Key اکانت جدید *</label>
+                <input class="input" type="password" id="render-api-key" dir="ltr" placeholder="rnd_xxxxxxxxxxxxxxxxxxxxxxxxxxxx">
+              </div>
+              <div class="field">
+                <label>نام سرویس جدید (اختیاری)</label>
+                <input class="input" type="text" id="render-svc-name" dir="ltr" placeholder="tg-reader-smart-archive">
+              </div>
+              <div class="field">
+                <label>منطقه سرور (Region)</label>
+                <select class="input" id="render-region">
+                  <option value="oregon">Oregon (US West)</option>
+                  <option value="frankfurt">Frankfurt (EU)</option>
+                  <option value="ohio">Ohio (US East)</option>
+                  <option value="singapore">Singapore (Asia)</option>
+                </select>
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+              <label style="display:inline-flex;align-items:center;gap:8px;font-size:12px;cursor:pointer;">
+                <input type="checkbox" id="render-pause-old" checked>
+                پس از ساخت سرور جدید، ورکر این سرور قدیم خودکار متوقف شود (جلوگیری از تداخل سشن تلگرام)
+              </label>
+              <button class="btn btn-success" type="button" id="btn-render-migrate" onclick="doRenderOneClickMigrate()">
+                🚀 انتقال خودکار با ۱ کلیک به اکانت Render جدید
+              </button>
+            </div>
+            <div id="render-migrate-result" style="display:none;margin-top:12px;padding:12px;border-radius:10px;background:var(--card);border:1px solid var(--border);font-size:13px;"></div>
+          </div>
+
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
             <button class="btn btn-primary" type="button" onclick="doCloudBackup()">☁️ ۱) بکاپ کامل روی سایت</button>
-            <button class="btn btn-success" type="button" onclick="copyMigrationEnv('minimal')">📋 ۲) کپی متغیر تک‌خطی انتقال</button>
-            <a class="btn btn-primary" href="https://railway.com/new" target="_blank" rel="noopener">🚀 ۳) ساخت سرور جدید Railway ↗</a>
+            <button class="btn btn-ghost" type="button" onclick="copyMigrationEnv('minimal')">📋 ۲) کپی BOOTSTRAP_CONFIG</button>
+            <a class="btn btn-primary" href="https://render.com/deploy?repo=https://github.com/infostlkala/tg-reader-smart-archive" target="_blank" rel="noopener">🚀 ۳) ساخت دستی با Blueprint در Render ↗</a>
             <button class="btn btn-danger" type="button" id="btn-pause-local" onclick="toggleLocalPause()">
               {{ '▶ ادامه کار ورکر این سرور' if worker_paused else '⏸ توقف ورکر این سرور قدیم' }}
             </button>
@@ -910,7 +947,7 @@ table.pro tr:hover td { background: rgba(148, 163, 184, .04); }
           <div id="migrate-msg"></div>
 
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
-            <button class="btn btn-ghost btn-sm" type="button" onclick="loadMigrationBundle()">👁 نمایش متغیرهای Raw Editor</button>
+            <button class="btn btn-ghost btn-sm" type="button" onclick="loadMigrationBundle()">👁 نمایش متغیرهای Environment</button>
             <button class="btn btn-ghost btn-sm" type="button" onclick="copyMigrationEnv('full')">📋 کپی کل .env کامل</button>
             <button class="btn btn-ghost btn-sm" type="button" onclick="doCloudRestore()">🔄 بازیابی این سرور از سایت</button>
             <a class="btn btn-ghost btn-sm" href="{{ url_for('admin_export_backup') }}">📥 دانلود بکاپ JSON</a>
@@ -918,30 +955,22 @@ table.pro tr:hover td { background: rgba(148, 163, 184, .04); }
 
           <div id="migration-preview" style="display:none;margin-top:14px;">
             <div class="field">
-              <label>نسخه تک‌خطی (برای Railway → Variables → Raw Editor):</label>
-              <textarea class="input" id="minimal-env-box" dir="ltr" readonly style="min-height:80px;font-family:monospace;font-size:12px;"></textarea>
+              <label>متغیرهای حداقلی (برای Render → Environment):</label>
+              <textarea class="input" id="minimal-env-box" dir="ltr" readonly style="min-height:95px;font-family:monospace;font-size:12px;"></textarea>
             </div>
             <div class="field" style="margin-top:10px;">
               <label>نسخه کامل همه متغیرها:</label>
-              <textarea class="input" id="full-env-box" dir="ltr" readonly style="min-height:130px;font-family:monospace;font-size:12px;"></textarea>
+              <textarea class="input" id="full-env-box" dir="ltr" readonly style="min-height:140px;font-family:monospace;font-size:12px;"></textarea>
             </div>
           </div>
         </div>
 
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-head"><h2>⚡ انتقال خودکار با یک دابل‌کلیک</h2></div>
-            <p class="muted">
-              فایل <code>switch-railway.bat</code> (یا <code>python switch_railway.py</code>) در پوشه پروژه قرار دارد. با اجرای آن تمام مراحل بکاپ، توقف سرور قدیم، ورود به اکانت جدید Railway، ساخت سرویس، ست کردن <code>BOOTSTRAP_CONFIG</code>، دیپلوی و تست سلامت خودکار انجام می‌شود.
-            </p>
-          </div>
-          <div class="card">
-            <div class="card-head"><h2>📂 بازیابی از فایل JSON</h2></div>
-            <form method="post" action="{{ url_for('admin_import_backup') }}" enctype="multipart/form-data" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-              <input class="input" type="file" name="backup_file" accept=".json,application/json" required style="flex:1;">
-              <button class="btn btn-ghost" type="submit">📤 آپلود و بازیابی</button>
-            </form>
-          </div>
+        <div class="card">
+          <div class="card-head"><h2>📂 بازیابی از فایل JSON</h2></div>
+          <form method="post" action="{{ url_for('admin_import_backup') }}" enctype="multipart/form-data" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+            <input class="input" type="file" name="backup_file" accept=".json,application/json" required style="flex:1;">
+            <button class="btn btn-ghost" type="submit">📤 آپلود و بازیابی</button>
+          </form>
         </div>
       </section>
 
@@ -1692,10 +1721,66 @@ async function copyMigrationEnv(mode) {
     const d = _cachedBundle || await fetchMigrationBundle();
     const txt = mode === 'full' ? d.full_env : d.minimal_env;
     await navigator.clipboard.writeText(txt);
-    toast('✅ در کلیپ‌بورد کپی شد — در Railway → Raw Editor پیست کنید', 'ok');
+    toast('✅ در کلیپ‌بورد کپی شد — در Render → Environment پیست کنید', 'ok');
   } catch (e) {
     await loadMigrationBundle();
     toast('متن متغیرها پایین نمایش داده شد', 'ok');
+  }
+}
+
+async function doRenderOneClickMigrate() {
+  const apiKey = (document.getElementById('render-api-key').value || '').trim();
+  const svcName = (document.getElementById('render-svc-name').value || '').trim();
+  const region = document.getElementById('render-region').value || 'oregon';
+  const pauseOld = document.getElementById('render-pause-old').checked;
+  const btn = document.getElementById('btn-render-migrate');
+  const box = document.getElementById('render-migrate-result');
+
+  if (!apiKey) {
+    toast('❌ لطفاً Render API Key اکانت جدید را وارد کنید', 'err');
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = '⏳ در حال بکاپ‌گیری و ساخت سرویس در اکانت جدید Render...';
+  box.style.display = 'none';
+
+  try {
+    const r = await fetch('{{ url_for("admin_render_migrate") }}', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        render_api_key: apiKey,
+        service_name: svcName,
+        region: region,
+        pause_current: pauseOld
+      })
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      toast('❌ ' + (d.error || 'خطا در انتقال'), 'err');
+      box.style.display = 'block';
+      box.innerHTML = `<span style="color:#ef4444;font-weight:700;">❌ خطا: ${d.error || 'نامشخص'}</span>`;
+    } else {
+      toast('✅ سرویس جدید در Render ساخته شد و در حال دیپلوی است!', 'ok');
+      if (d.worker_paused) {
+        const lbl = document.getElementById('local-pause-lbl');
+        const pbtn = document.getElementById('btn-pause-local');
+        if (lbl) { lbl.textContent = 'متوقف برای انتقال ⏸'; lbl.style.color = '#ef4444'; }
+        if (pbtn) { pbtn.textContent = '▶ ادامه کار ورکر این سرور'; }
+      }
+      box.style.display = 'block';
+      box.innerHTML = `
+        <div style="color:#10b981;font-weight:800;margin-bottom:6px;">✅ انتقال با موفقیت آغاز شد! هیچ داده‌ای از دست نرفته است.</div>
+        <div>سرویس جدید: <strong dir="ltr">${d.service_name}</strong></div>
+        <div style="margin-top:4px;">آدرس پنل جدید (پس از ۱-۲ دقیقه دیپلوی): <a href="${d.url}/admin" target="_blank" rel="noopener" dir="ltr" style="color:#3b82f6;font-weight:700;">${d.url}/admin ↗</a></div>
+        <div style="margin-top:4px;">داشبورد Render اکانت جدید: <a href="${d.dashboard_url}" target="_blank" rel="noopener" dir="ltr" style="color:#3b82f6;">${d.dashboard_url} ↗</a></div>
+      `;
+    }
+  } catch (e) {
+    toast('❌ خطا در ارتباط با سرور: ' + e, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🚀 انتقال خودکار با ۱ کلیک به اکانت Render جدید';
   }
 }
 

@@ -399,3 +399,30 @@ class Store:
                     (ch, pf),
                 )
                 return cur.rowcount or 0
+
+    def get_deleted_folders(self) -> list:
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT channel, product_folder FROM deleted_folders"
+                ).fetchall()
+                return [{"channel": str(r["channel"]), "product_folder": str(r["product_folder"])} for r in rows]
+
+    def restore_deleted_folders(self, items: list) -> int:
+        if not items:
+            return 0
+        count = 0
+        with self._lock:
+            with self._connect() as conn:
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    ch = str(it.get("channel") or "").strip().lstrip("@")
+                    pf = str(it.get("product_folder") or "").strip()
+                    if ch and pf:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO deleted_folders (channel, product_folder) VALUES (?, ?)",
+                            (ch, pf),
+                        )
+                        count += 1
+        return count
