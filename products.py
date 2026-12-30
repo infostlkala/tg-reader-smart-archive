@@ -151,13 +151,29 @@ VISION_PROMPT = (
 
 def ai_vision_describe(image_bytes: bytes, mime: str, base_url: str,
                        api_key: str, model: str,
-                       fallback_models: list | None = None) -> dict:
+                       fallback_models: list | None = None,
+                       caption: str = "", filename: str = "",
+                       include_folder: bool = False) -> dict:
     """تحلیل بینایی عکس محصول: عنوان/توضیح/تگ فارسی از خود تصویر.
     b64 data-URL می‌فرستد؛ در خطای مدل، مدل بعدی را امتحان می‌کند."""
     import requests
     import base64
     b64 = base64.b64encode(image_bytes).decode()
     data_url = f"data:{mime or 'image/jpeg'};base64,{b64}"
+    prompt_text = VISION_PROMPT
+    if include_folder:
+        prompt_text += (
+            '\nهمچنین فیلد "folder_name" (نام کوتاه انگلیسی lowercase با خط‌تیره، حداکثر ۴ کلمه، مثلاً dragon-desk-lamp) '
+            "را هم در JSON برگردان."
+        )
+    hints = []
+    if caption and caption.strip():
+        hints.append(f"توضیح/کپشن تلگرام: {caption.strip()[:300]}")
+    if filename and filename.strip():
+        hints.append(f"نام فایل: {filename.strip()[:120]}")
+    if hints:
+        prompt_text += "\nاطلاعات کمکی (اولویت تحلیل با ظاهر واقعی کالا در تصویر است):\n" + "\n".join(hints)
+
     extras = fallback_models if fallback_models is not None else _default_fallback_models()
     models = [m for m in ([model] + [x for x in extras if x != model]) if m]
     if not models:
@@ -171,7 +187,7 @@ def ai_vision_describe(image_bytes: bytes, mime: str, base_url: str,
                                        "User-Agent": AI_USER_AGENT},
                               json={"model": mdl, "temperature": 0.2,
                                     "messages": [{"role": "user", "content": [
-                                        {"type": "text", "text": VISION_PROMPT},
+                                        {"type": "text", "text": prompt_text},
                                         {"type": "image_url",
                                          "image_url": {"url": data_url}}]}]},
                               timeout=120)

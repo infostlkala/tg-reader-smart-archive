@@ -2068,18 +2068,48 @@ def _group_products_job(channel: str, only_ungrouped: bool = False,
 
             meta = None
             need_ai_meta = any(m.get("ai_status") != "generated" for m in members)
-            if ai_ok and not ai_auth_broken and need_ai_meta and (cap is not None or zip_name):
+            cap_text = (cap.get("text") or "") if cap else ""
+            hint_name = zip_name or folder
+
+            # اولویت اول: تحلیل بینایی عکس کاور محصول برای تولید عنوان و توضیحات
+            if ai_ok and not ai_auth_broken and _ai["vision"] and need_ai_meta:
+                cover = next((m for m in members
+                              if m.get("has_media") == "photo" and m.get("media_url")),
+                             None)
+                if cover:
+                    try:
+                        img_r = requests.get(
+                            cover["media_url"], timeout=30,
+                            headers={"User-Agent": publisher.BROWSER_UA,
+                                     "Accept": "*/*",
+                                     "Referer": pub_cfg.get("media_base_url") or "https://stlkala.com/"})
+                        img_r.raise_for_status()
+                        ctype = (img_r.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
+                        meta = products.ai_vision_describe(
+                            img_r.content, ctype,
+                            _ai["base_url"], _ai["api_key"], _ai["model"],
+                            caption=cap_text, filename=hint_name, include_folder=True)
+                        if not already_grouped and meta.get("folder_name"):
+                            folder = products._slug(str(meta.get("folder_name") or ""), folder)
+                        print(f"[group] محصول '{folder}': vision OK — {str(meta.get('title'))[:50]}", flush=True)
+                    except Exception as ve:
+                        if "401" in str(ve) or "403" in str(ve):
+                            ai_auth_broken = True
+                        print(f"[group] vision '{folder}': {str(ve)[:100]}", flush=True)
+
+            # Fallback متنی فقط در صورتی که عکس موجود نباشد یا تحلیل تصویر ناموفق باشد
+            if ai_ok and not ai_auth_broken and need_ai_meta and not meta and (cap is not None or zip_name):
                 try:
                     meta = products._call_ai(
                         products.build_retail_product_prompt(
-                            caption=(cap.get("text") or "") if cap else "",
-                            filename=zip_name or folder,
+                            caption=cap_text,
+                            filename=hint_name,
                             include_folder=True,
                         ),
                         _ai["base_url"], _ai["api_key"], _ai["model"])
                     if not already_grouped:
                         folder = products._slug(str(meta.get("folder_name") or ""), folder)
-                    print(f"[group] zip#{z['id'] if z else '-'}: AI -> '{folder}'", flush=True)
+                    print(f"[group] zip#{z['id'] if z else '-'}: AI text fallback -> '{folder}'", flush=True)
                 except Exception as ai_err:
                     err_s = str(ai_err)
                     if "401" in err_s or "403" in err_s:
@@ -2096,31 +2126,6 @@ def _group_products_job(channel: str, only_ungrouped: bool = False,
                     seen_folders[folder] = 1
 
             moved = _move_media_to_product(channel, folder, members, pub_cfg)
-
-            # تحلیل بینایی: عکس کاور محصول → عنوان/توضیح/تگ فارسی از خود تصویر
-            if ai_ok and not ai_auth_broken and _ai["vision"] and need_ai_meta and not meta:
-                cover = next((m for m in members
-                              if m.get("has_media") == "photo" and m.get("media_url")),
-                             None)
-                if cover:
-                    try:
-                        img_r = requests.get(
-                            cover["media_url"], timeout=30,
-                            headers={"User-Agent": publisher.BROWSER_UA,
-                                     "Accept": "*/*",
-                                     "Referer": pub_cfg.get("media_base_url") or "https://stlkala.com/"})
-                        img_r.raise_for_status()
-                        ctype = (img_r.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
-                        vis = products.ai_vision_describe(
-                            img_r.content, ctype,
-                            _ai["base_url"], _ai["api_key"], _ai["model"])
-                        meta = vis
-                        print(f"[group] محصول '{folder}': vision OK — "
-                              f"{str(vis.get('title'))[:50]}", flush=True)
-                    except Exception as ve:
-                        if "401" in str(ve) or "403" in str(ve):
-                            ai_auth_broken = True
-                        print(f"[group] vision '{folder}': {str(ve)[:100]}", flush=True)
 
             payloads = []
             for m in members:
@@ -2612,17 +2617,36 @@ def admin_product_ai_enrich():
     cap = next((m for m in members if (m.get("text") or "").strip()), None)
     file_m = next((m for m in members if products.is_file_post(m)), None)
     zip_name = (file_m.get("media_name") or "") if file_m else ""
-    try:
-        meta = products._call_ai(
-            products.build_retail_product_prompt(
-                caption=(cap.get("text") or "") if cap else "",
-                filename=zip_name or folder,
-                include_folder=False,
-            ),
-            _ai["base_url"], _ai["api_key"], _ai["model"])
-    except Exception as e:
-        _log("product-ai", f"{folder} failed: {str(e)[:120]}", "err")
-        return jsonify({"ok": False, "error": str(e)[:200]}), 500
+    cap_text = (cap.get("text") or "") if cap else ""
+    pub = current_pub_cfg()
+    meta = None
+    if _ai.get("vision"):
+        cover = next((m for m in members if m.get("has_media") == "photo" and m.get("media_url")), None)
+        if cover:
+            try:
+                img_r = requests.get(
+                    cover["media_url"], timeout=30,
+                    headers={"User-Agent": publisher.BROWSER_UA, "Accept": "*/*",
+                             "Referer": pub.get("media_base_url") or "https://stlkala.com/"})
+                img_r.raise_for_status()
+                ctype = (img_r.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
+                meta = products.ai_vision_describe(
+                    img_r.content, ctype, _ai["base_url"], _ai["api_key"], _ai["model"],
+                    caption=cap_text, filename=zip_name or folder, include_folder=False)
+            except Exception as ve:
+                _log("product-ai", f"{folder} vision fallback: {str(ve)[:100]}", "warn")
+    if not meta:
+        try:
+            meta = products._call_ai(
+                products.build_retail_product_prompt(
+                    caption=cap_text,
+                    filename=zip_name or folder,
+                    include_folder=False,
+                ),
+                _ai["base_url"], _ai["api_key"], _ai["model"])
+        except Exception as e:
+            _log("product-ai", f"{folder} failed: {str(e)[:120]}", "err")
+            return jsonify({"ok": False, "error": str(e)[:200]}), 500
 
     payloads = []
     for m in members:
@@ -2697,15 +2721,33 @@ def admin_ai_rewrite():
             cap = next((m for m in members if (m.get("text") or "").strip()), None)
             file_m = next((m for m in members if products.is_file_post(m)), None)
             zip_name = (file_m.get("media_name") or "") if file_m else ""
+            cap_text = (cap.get("text") or "") if cap else ""
             try:
-                meta = products._call_ai(
-                    products.build_retail_product_prompt(
-                        caption=(cap.get("text") or "") if cap else "",
-                        filename=zip_name or pf,
-                        include_folder=False,
-                    ),
-                    _ai["base_url"], _ai["api_key"], _ai["model"],
-                )
+                meta = None
+                if _ai.get("vision"):
+                    cover = next((m for m in members if m.get("has_media") == "photo" and m.get("media_url")), None)
+                    if cover:
+                        try:
+                            img_r = requests.get(
+                                cover["media_url"], timeout=30,
+                                headers={"User-Agent": publisher.BROWSER_UA, "Accept": "*/*",
+                                         "Referer": pub_cfg.get("media_base_url") or "https://stlkala.com/"})
+                            img_r.raise_for_status()
+                            ctype = (img_r.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
+                            meta = products.ai_vision_describe(
+                                img_r.content, ctype, _ai["base_url"], _ai["api_key"], _ai["model"],
+                                caption=cap_text, filename=zip_name or pf, include_folder=False)
+                        except Exception:
+                            meta = None
+                if not meta:
+                    meta = products._call_ai(
+                        products.build_retail_product_prompt(
+                            caption=cap_text,
+                            filename=zip_name or pf,
+                            include_folder=False,
+                        ),
+                        _ai["base_url"], _ai["api_key"], _ai["model"],
+                    )
                 payloads = []
                 for m in members:
                     if meta.get("title"):
